@@ -1,6 +1,6 @@
 {
- "versionCode": 10,
- "versionName": "1.9",
+ "versionCode": 11,
+ "versionName": "2.0",
  "apk": "ReelPilot.apk",
- "notes": "Не застревает в комментариях; во время звонка ждёт, а не открывает Instagram"
+ "notes": "Фиксы шторки, scrubber, повторных лайков и звонка; отправка рилсов друзьям; реакции в Директе"
 }
