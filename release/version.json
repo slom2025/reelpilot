@@ -1,6 +1,6 @@
 {
- "versionCode": 11,
- "versionName": "2.0",
+ "versionCode": 12,
+ "versionName": "2.1",
  "apk": "ReelPilot.apk",
  "notes": "Фиксы шторки, scrubber, повторных лайков и звонка; отправка рилсов друзьям; реакции в Директе"
 }
