@@ -289,9 +289,16 @@ public class ReelService extends AccessibilityService {
         }
         if (!buttons) {
             if (noButtonsSince == 0) noButtonsSince = now;
-            // Ждём 3 с (вдруг ролик просто прогружается), затем закрываем шторку поверх Reels
-            if (now - noButtonsSince > 3000 && now - lastEnsure >= 8000) {
-                triggerEnsureReels();
+            // Если открыта шторка «Поделиться» поверх Reels — закрываем её
+            if (shareSheetOpen()) {
+                if (now - lastEnsure >= 8000) triggerEnsureReels();
+                return;
+            }
+            // Внутри ленты Reels бывают карточки без кнопок («Рекомендации для вас» и т.п.) — просто листаем их!
+            if (now - noButtonsSince > 2500) {
+                Journal.add("Карточка без кнопок в Reels (рекомендации/вставка), листаю");
+                noButtonsSince = 0;
+                next();
             }
             return;
         }
@@ -797,7 +804,7 @@ public class ReelService extends AccessibilityService {
                 String id = x.getViewIdResourceName();
                 if (id != null && (id.endsWith("/direct_tab") || id.endsWith("/action_bar_inbox_button"))) return true;
                 String s = label(x);
-                return s.startsWith("сообщения") || s.startsWith("direct") || s.startsWith("messenger");
+                return s.startsWith("сообщение") || s.startsWith("сообщения") || s.startsWith("direct") || s.startsWith("messenger");
             }
         });
         if (dmTab == null) {
@@ -822,16 +829,23 @@ public class ReelService extends AccessibilityService {
             sleep(2300);
 
             String chatTitle = detectChatTitle();
-            List<AccessibilityNodeInfo> cards = findIncomingReelCards();
-            for (int i = 0; i < cards.size() && running && !inCall(); i++) {
-                AccessibilityNodeInfo card = cards.get(i);
-                String msgKey = chatTitle + "|" + cardSignature(card);
+            if (isThreadDisabled()) {
+                Journal.add("Директ (" + chatTitle + "): отправка сообщений/реакций ограничена Instagram");
+                performGlobalAction(GLOBAL_ACTION_BACK);
+                sleep(1600);
+                continue;
+            }
+
+            List<AccessibilityNodeInfo> msgs = findIncomingReelMessages();
+            for (int i = 0; i < msgs.size() && running && !inCall(); i++) {
+                AccessibilityNodeInfo msg = msgs.get(i);
+                String msgKey = chatTitle + "|" + cardSignature(msg);
                 if (p.isDmReacted(msgKey)) continue;
-                if (hasReactionNear(card)) {
+                if (hasReactionInMessage(msg)) {
                     p.markDmReacted(msgKey);
                     continue;
                 }
-                String used = reactToCard(card);
+                String used = reactToMessage(msg);
                 if (used != null) {
                     p.markDmReacted(msgKey);
                     reactedTotal++;
@@ -848,6 +862,15 @@ public class ReelService extends AccessibilityService {
         ensureReels();
     }
 
+    boolean isThreadDisabled() {
+        return findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/thread_disabled_title") && x.isVisibleToUser();
+            }
+        }) != null;
+    }
+
     AccessibilityNodeInfo findUnreadReelChat(final List<String> visited) {
         AccessibilityNodeInfo root = igRoot();
         if (root == null) return null;
@@ -860,14 +883,13 @@ public class ReelService extends AccessibilityService {
             seen++;
             if (n == null || !n.isVisibleToUser()) continue;
             String id = n.getViewIdResourceName();
-            boolean isRow = id != null && (id.contains("row_inbox_container") || id.contains("inbox_thread") || id.contains("thread_row"));
-            if (!isRow && n.isClickable()) {
-                Rect r = new Rect();
-                n.getBoundsInScreen(r);
-                if (r.width() > wh[0] * 0.7 && r.height() >= 100 && r.height() <= 380 && r.top > wh[1] * 0.15 && r.bottom < wh[1] * 0.88) {
-                    isRow = true;
-                }
-            }
+            if (id != null && id.contains("igds_people_cell")) continue; // блок «Аккаунты для подписки»
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            // В swipeable_tab_view_pager соседние вкладки лежат вне экрана по X — берём только на экране
+            boolean onScreen = r.left >= 0 && r.right <= wh[0] && r.top > wh[1] * 0.15 && r.bottom < wh[1] * 0.88;
+            boolean isRow = onScreen && ((id != null && (id.contains("row_inbox_container") || id.contains("inbox_thread") || id.contains("thread_row")))
+                    || (n.isClickable() && r.width() > wh[0] * 0.7 && r.height() >= 100 && r.height() <= 380));
             if (isRow && isUnreadOrReelChatRow(n)) {
                 String sig = chatRowSignature(n);
                 if (!visited.contains(sig)) return n;
@@ -884,12 +906,10 @@ public class ReelService extends AccessibilityService {
         StringBuilder sb = new StringBuilder();
         collectText(row, sb, 0);
         String all = sb.toString().toLowerCase();
-        boolean unread = all.contains("непрочитан") || all.contains("unread")
-                || all.contains("новое сообщение") || all.contains("new message")
+        if (all.contains("подписаться") || all.contains("рекомендации")) return false;
+        return all.contains("не прочитано") || all.contains("непрочитан") || all.contains("unread")
+                || all.contains("новых сообщен") || all.contains("новое сообщение") || all.contains("new message")
                 || hasChildIdContaining(row, "unread") || hasChildIdContaining(row, "blue_dot");
-        if (!unread) return false;
-        // Если явно указано, что это не рилс (например, звонок) — всё равно можно зайти, если текст про видео/рилс/сообщение
-        return true;
     }
 
     static boolean hasChildIdContaining(AccessibilityNodeInfo root, final String part) {
@@ -919,14 +939,15 @@ public class ReelService extends AccessibilityService {
         AccessibilityNodeInfo t = findAll(new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
-                return id != null && (id.contains("header_title") || id.contains("thread_title")) && x.isVisibleToUser()
+                return id != null && (id.endsWith("/header_title") || id.endsWith("/thread_title")) && x.isVisibleToUser()
                         && x.getText() != null && x.getText().length() > 0;
             }
         });
         return t != null && t.getText() != null ? t.getText().toString().trim() : "чат";
     }
 
-    List<AccessibilityNodeInfo> findIncomingReelCards() {
+    /** Входящие сообщения с рилсами в чате: message_content с reel_share_item_view и sender_avatar. */
+    List<AccessibilityNodeInfo> findIncomingReelMessages() {
         List<AccessibilityNodeInfo> out = new ArrayList<AccessibilityNodeInfo>();
         AccessibilityNodeInfo root = igRoot();
         if (root == null) return out;
@@ -938,30 +959,29 @@ public class ReelService extends AccessibilityService {
             AccessibilityNodeInfo n = q.poll();
             seen++;
             if (n == null || !n.isVisibleToUser()) continue;
-            Rect r = new Rect();
-            n.getBoundsInScreen(r);
-            // Входящая карточка рилса: слева (left < 35% ширины), крупная, в зоне ленты сообщений
-            if (r.left < wh[0] * 0.35 && r.width() > wh[0] * 0.25 && r.width() < wh[0] * 0.85
-                    && r.height() > wh[1] * 0.14 && r.height() < wh[1] * 0.65
-                    && r.top > wh[1] * 0.12 && r.bottom < wh[1] * 0.88) {
-                String id = n.getViewIdResourceName();
-                String idLow = id != null ? id.toLowerCase() : "";
-                StringBuilder sb = new StringBuilder();
-                collectText(n, sb, 0);
-                String txt = sb.toString().toLowerCase();
-                boolean looksLikeReel = idLow.contains("clip") || idLow.contains("reel") || idLow.contains("xma")
-                        || txt.contains("reels") || txt.contains("рилс") || txt.contains("видео") || txt.contains("video");
-                if (looksLikeReel) {
-                    // Не добавляем вложенные дубликаты с тем же центром
-                    boolean dup = false;
-                    for (AccessibilityNodeInfo prev : out) {
-                        Rect pr = new Rect();
-                        prev.getBoundsInScreen(pr);
-                        if (Math.abs(pr.centerY() - r.centerY()) < 100) { dup = true; break; }
+            String id = n.getViewIdResourceName();
+            if (id != null && id.endsWith("/message_content")) {
+                AccessibilityNodeInfo reelCard = find(n, new Match() {
+                    public boolean ok(AccessibilityNodeInfo x) {
+                        String cid = x.getViewIdResourceName();
+                        return cid != null && (cid.endsWith("/reel_share_item_view") || cid.endsWith("/message_content_portrait_xma_container"))
+                                && x.isVisibleToUser();
                     }
-                    if (!dup) out.add(n);
-                    continue;
+                });
+                AccessibilityNodeInfo avatar = find(n, new Match() {
+                    public boolean ok(AccessibilityNodeInfo x) {
+                        String cid = x.getViewIdResourceName();
+                        return cid != null && cid.endsWith("/sender_avatar") && x.isVisibleToUser();
+                    }
+                });
+                if (reelCard != null && avatar != null) {
+                    Rect r = new Rect();
+                    reelCard.getBoundsInScreen(r);
+                    if (r.top > wh[1] * 0.10 && r.bottom < wh[1] * 0.90) {
+                        out.add(n);
+                    }
                 }
+                continue;
             }
             for (int i = 0; i < n.getChildCount(); i++) {
                 AccessibilityNodeInfo c = n.getChild(i);
@@ -971,47 +991,60 @@ public class ReelService extends AccessibilityService {
         return out;
     }
 
-    static String cardSignature(AccessibilityNodeInfo card) {
-        StringBuilder sb = new StringBuilder();
-        collectText(card, sb, 0);
-        String s = sb.toString().trim();
-        if (s.length() > 100) s = s.substring(0, 100);
-        if (s.length() == 0) {
-            Rect r = new Rect();
-            card.getBoundsInScreen(r);
-            s = r.width() + "x" + r.height();
-        }
-        return s;
-    }
-
-    boolean hasReactionNear(AccessibilityNodeInfo card) {
-        final Rect cb = new Rect();
-        card.getBoundsInScreen(cb);
-        return findAll(new Match() {
+    static String cardSignature(AccessibilityNodeInfo msg) {
+        AccessibilityNodeInfo title = find(msg, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
-                if (!x.isVisibleToUser()) return false;
                 String id = x.getViewIdResourceName();
-                String s = label(x);
-                boolean isReact = (id != null && id.toLowerCase().contains("reaction"))
-                        || s.contains("реакц") || s.contains("reaction")
-                        || s.equals("😂") || s.equals("❤️") || s.equals("❤") || s.equals("🔥");
-                if (!isReact) return false;
-                Rect r = new Rect();
-                x.getBoundsInScreen(r);
-                return r.top >= cb.top - 40 && r.bottom <= cb.bottom + 120;
+                return id != null && id.endsWith("/title_text") && x.getText() != null && x.getText().length() > 0;
             }
-        }) != null;
+        });
+        if (title != null && title.getText() != null) return title.getText().toString().trim();
+        StringBuilder sb = new StringBuilder();
+        collectText(msg, sb, 0);
+        String s = sb.toString().trim();
+        return s.length() > 100 ? s.substring(0, 100) : s;
     }
 
-    String reactToCard(AccessibilityNodeInfo card) {
+    /** true, если под этим сообщением уже есть хотя бы одна реакция (в контейнере id=reactions есть дети). */
+    static boolean hasReactionInMessage(AccessibilityNodeInfo msg) {
+        AccessibilityNodeInfo reactions = find(msg, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/reactions");
+            }
+        });
+        return reactions != null && reactions.getChildCount() > 0;
+    }
+
+    String reactToMessage(AccessibilityNodeInfo msg) {
+        AccessibilityNodeInfo card = find(msg, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && (id.endsWith("/reel_share_item_view") || id.endsWith("/message_content_portrait_xma_container"))
+                        && x.isVisibleToUser();
+            }
+        });
+        if (card == null) card = msg;
         Rect r = new Rect();
         card.getBoundsInScreen(r);
         float cx = r.exactCenterX(), cy = r.exactCenterY();
-        // Долгое нажатие открывает панель реакций
-        Path lpth = new Path();
-        lpth.moveTo(cx, cy);
-        gesture(lpth, 0, 750);
-        sleep(1400);
+
+        // Если под сообщением есть кнопка reaction_add («Нажмите, чтобы отреагировать смайликом») — жмём её, иначе долгий тап по карточке
+        AccessibilityNodeInfo addBtn = find(msg, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/reaction_add") && x.isVisibleToUser();
+            }
+        });
+        if (addBtn != null) {
+            click(addBtn);
+            sleep(1400);
+        } else {
+            Path lpth = new Path();
+            lpth.moveTo(cx, cy);
+            gesture(lpth, 0, 750);
+            sleep(1400);
+        }
 
         // Пробуем случайный порядок из 😂, ❤️, 🔥 (если выбранный есть на панели — жмём его)
         int start = rnd.nextInt(DM_EMOJIS.length);
