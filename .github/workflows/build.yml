@@ -3,10 +3,16 @@ name: Build APK
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'release/**'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +58,21 @@ jobs:
           "$BT/apksigner" sign --ks key.jks --ks-pass pass:reelpilot --key-pass pass:reelpilot \
             --out build/ReelPilot.apk build/app.aligned.apk
           "$BT/apksigner" verify --print-certs build/ReelPilot.apk
+
+          mkdir -p release
+          cp build/ReelPilot.apk release/ReelPilot.apk
+          python3 -c "import json,sys; json.dump({'versionCode':int(sys.argv[1]),'versionName':sys.argv[2],'apk':'ReelPilot.apk','notes':sys.argv[3]}, open('release/version.json','w'), ensure_ascii=False, indent=1)" \
+            "$VC" "$VN" "Фиксы шторки, scrubber, повторных лайков и звонка; отправка рилсов друзьям; реакции в Директе"
+
+      - name: Commit release APK
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add release/ReelPilot.apk release/version.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Release APK [skip ci]"
+            git push
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
