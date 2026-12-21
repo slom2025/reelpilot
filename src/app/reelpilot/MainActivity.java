@@ -29,7 +29,7 @@ public class MainActivity extends Activity {
     EditText[] actMin = new EditText[Prefs.ACTIONS.length];
     EditText[] actMax = new EditText[Prefs.ACTIONS.length];
     CheckBox self;
-    EditText fbMin, fbMax, maxWatch, comments;
+    EditText fbMin, fbMax, maxWatch, comments, friends;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -99,6 +99,15 @@ public class MainActivity extends Activity {
         comments.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         box.addView(comments);
 
+        header("Друзья для отправки рилсов (юзернеймы, каждый с новой строки)");
+        friends = new EditText(this);
+        friends.setHint("tourist_n1\nsofiya_zhidikova");
+        friends.setText(p.friendsRaw());
+        friends.setMinLines(3);
+        friends.setGravity(Gravity.TOP);
+        friends.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        box.addView(friends);
+
         header("Досмотр");
         self = new CheckBox(this);
         self.setText("Листать самому (сними галочку, если включил «Автопрокрутку» в самом Instagram)");
@@ -167,6 +176,7 @@ public class MainActivity extends Activity {
             p.setAction(Prefs.ACTIONS[i], actOn[i].isChecked(), val(actMin[i]), val(actMax[i]));
         p.setWatch(self.isChecked(), val(fbMin), val(fbMax), val(maxWatch));
         p.setComments(comments.getText().toString());
+        p.setFriends(friends.getText().toString());
     }
 
     // ---- маленькие помощники для разметки

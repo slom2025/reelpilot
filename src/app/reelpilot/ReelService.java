@@ -6,8 +6,10 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.HardwareBuffer;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -27,6 +29,7 @@ import android.widget.Toast;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
 
@@ -61,6 +64,12 @@ public class ReelService extends AccessibilityService {
     int reelNo = 0;
     long reelStart;
     long fallbackMs;
+    long reelDurationMs = -1;
+    String curReelKey = "";
+    boolean reelLiked;
+    boolean reelReposted;
+    boolean reelShared;
+    long noButtonsSince;
     final List<int[]> startSigs = new ArrayList<int[]>();
     boolean diverged;
     int matchStreak;
@@ -68,6 +77,13 @@ public class ReelService extends AccessibilityService {
     float prevProgress = -1;
     float firstProgress = -1;
     boolean progressSeen;
+
+    // История обработанных роликов (чтобы не лайкать / не репостить / не отправлять повторно)
+    final LinkedHashSet<String> likedReels = new LinkedHashSet<String>();
+    final LinkedHashSet<String> repostedReels = new LinkedHashSet<String>();
+    final LinkedHashSet<String> sharedReels = new LinkedHashSet<String>();
+    int lastFriendIdx = -1;
+    static final String[] DM_EMOJIS = {"😂", "❤️", "🔥"};
 
     // Скриншоты для определения конца ролика
     boolean shotsOk = Build.VERSION.SDK_INT >= 30;
@@ -217,9 +233,26 @@ public class ReelService extends AccessibilityService {
         }
     };
 
+    boolean inCall() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return false;
+            int m = am.getMode();
+            return m == AudioManager.MODE_RINGTONE
+                    || m == AudioManager.MODE_IN_CALL
+                    || m == AudioManager.MODE_IN_COMMUNICATION;
+        } catch (Throwable ignored) { return false; }
+    }
+
     void step() {
         long now = SystemClock.elapsedRealtime();
         if (busy || swiping) return;
+
+        if (inCall()) {
+            if (pausedAt == 0) pausedAt = now;
+            updateButton("■ Стоп (звонок)");
+            return;
+        }
 
         AccessibilityNodeInfo root = igRoot();
         if (root == null) {
@@ -234,31 +267,64 @@ public class ReelService extends AccessibilityService {
             if (away > 60000) resetReel();
             else { reelStart += away; lastShot = now; }
         }
-        boolean reels = find(root, new Match() {
+
+        if (closePopup(root)) return;
+
+        boolean pager = find(root, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
                 return id != null && id.endsWith("/clips_viewer_view_pager") && x.isVisibleToUser();
             }
         }) != null;
+        boolean buttons = reelButtonsVisible(root);
+        boolean reels = pager && buttons;
         if (reels != lastReels) { lastReels = reels; Journal.add(reels ? "Вижу Reels" : "Не вижу Reels"); }
-        if (!reels) {
-            // В ленте и других разделах ничего не делаем: возвращаемся в Reels (не чаще раза в 10 с)
-            if (now - lastEnsure < 10000) return;
-            busy = true;
-            new Thread(new Runnable() { public void run() {
-                try { ensureReels(); } catch (Throwable ignored) { }
-                h.post(new Runnable() { public void run() { resetReel(); busy = false; } });
-            } }).start();
+
+        if (!pager) {
+            noButtonsSince = 0;
+            // В ленте, в шторке комментариев или другом разделе: возвращаемся в Reels (не чаще раза в 8 с)
+            if (now - lastEnsure < 8000) return;
+            triggerEnsureReels();
+            return;
+        }
+        if (!buttons) {
+            if (noButtonsSince == 0) noButtonsSince = now;
+            // Ждём 3 с (вдруг ролик просто прогружается), затем закрываем шторку поверх Reels
+            if (now - noButtonsSince > 3000 && now - lastEnsure >= 8000) {
+                triggerEnsureReels();
+            }
+            return;
+        }
+        noButtonsSince = 0;
+
+        // Определяем текущий ролик: если он сменился (автопрокрутка или свайп), обновляем состояние
+        String key = detectReelKey(root);
+        if (key.length() > 0) {
+            if (curReelKey.length() == 0) curReelKey = key;
+            else if (!curReelKey.equals(key)) {
+                resetReel();
+                curReelKey = key;
+            }
+        }
+
+        long watched = now - reelStart;
+        updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60));
+
+        // 1) Конец ролика по полосе прогресса (проверяем до действий, чтобы не делать действия на уже закончившемся ролике)
+        if (p.selfScroll() && checkProgress(root)) {
+            Journal.add("Конец ролика (по полосе прогресса), " + watched / 1000 + " с");
+            next();
             return;
         }
 
-        if (closePopup(root)) return;
+        // 2) Страховка: если знаем точную длительность ролика из scrubber и уже пересмотрели его (например, читали комменты)
+        if (p.selfScroll() && reelDurationMs >= 3000 && watched > reelDurationMs + 3000) {
+            Journal.add("Конец ролика (по длительности " + (reelDurationMs / 1000) + " с), смотрел " + watched / 1000 + " с");
+            next();
+            return;
+        }
 
-        long watched = now - reelStart;
-        updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60)
-                + (reels ? "" : "\nоткрой Reels"));
-
-        // 1) Действия по случайному таймеру
+        // 3) Действия по случайному таймеру
         if (watched > 3000 && now - lastActionEnd > 15000) {
             for (int i = Prefs.ACTIONS.length - 1; i >= 0; i--) {
                 String a = Prefs.ACTIONS[i];
@@ -272,13 +338,10 @@ public class ReelService extends AccessibilityService {
 
         if (!p.selfScroll()) return;
 
-        // 2) Конец ролика по полосе прогресса (если Instagram её показывает)
-        if (checkProgress(root)) { Journal.add("Конец ролика (по полосе прогресса), " + watched / 1000 + " с"); next(); return; }
-
-        // 3) Страховка: максимум времени на рилс
+        // 4) Страховка: максимум времени на рилс
         if (watched > p.maxWatch() * 1000L) { Journal.add("Достигнут максимум " + p.maxWatch() + " с, листаю"); next(); return; }
 
-        // 4) Конец ролика по повтору кадров
+        // 5) Конец ролика по повтору кадров
         if (shotsOk) {
             if (!diverged && watched > Math.max(25000, fallbackMs) && !progressSeen) {
                 Journal.add("Картинка почти не меняется (статичный ролик), листаю");
@@ -292,16 +355,72 @@ public class ReelService extends AccessibilityService {
         }
     }
 
+    void triggerEnsureReels() {
+        busy = true;
+        final String beforeKey = curReelKey;
+        new Thread(new Runnable() { public void run() {
+            try { ensureReels(); } catch (Throwable ignored) { }
+            h.post(new Runnable() { public void run() {
+                AccessibilityNodeInfo r = igRoot();
+                String afterKey = r != null ? detectReelKey(r) : "";
+                // Сбрасываем таймер ролика, только если реально перешли на другой ролик
+                if (beforeKey.length() == 0 || (afterKey.length() > 0 && !afterKey.equals(beforeKey))) {
+                    resetReel();
+                    curReelKey = afterKey;
+                }
+                busy = false;
+            } });
+        } }).start();
+    }
+
     void resetReel() {
         reelNo++;
         reelStart = SystemClock.elapsedRealtime();
         fallbackMs = randSec(p.fbMin(), p.fbMax());
+        reelDurationMs = -1;
+        curReelKey = "";
+        reelLiked = false;
+        reelReposted = false;
+        reelShared = false;
+        noButtonsSince = 0;
         startSigs.clear();
         diverged = false;
         matchStreak = 0;
         prevProgress = -1;
         firstProgress = -1;
         progressSeen = false;
+    }
+
+    static String detectReelKey(AccessibilityNodeInfo root) {
+        if (root == null) return "";
+        AccessibilityNodeInfo media = find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/clips_media_component") && x.isVisibleToUser()
+                        && x.getContentDescription() != null && x.getContentDescription().length() > 0;
+            }
+        });
+        String s = media != null ? media.getContentDescription().toString().trim() : "";
+        if (s.length() == 0) {
+            AccessibilityNodeInfo author = find(root, new Match() {
+                public boolean ok(AccessibilityNodeInfo x) {
+                    String id = x.getViewIdResourceName();
+                    return id != null && id.endsWith("/clips_author_username") && x.isVisibleToUser();
+                }
+            });
+            if (author != null) s = label(author);
+        }
+        if (s.length() > 120) s = s.substring(0, 120);
+        return s;
+    }
+
+    static void rememberReel(LinkedHashSet<String> set, String key) {
+        if (key == null || key.length() == 0) return;
+        set.add(key);
+        if (set.size() > 60) {
+            java.util.Iterator<String> it = set.iterator();
+            if (it.hasNext()) { it.next(); it.remove(); }
+        }
     }
 
     long randSec(int min, int max) {
@@ -326,29 +445,47 @@ public class ReelService extends AccessibilityService {
 
     /** true, если нашли полосу прогресса и ролик дошёл до конца (или начался заново). */
     boolean checkProgress(AccessibilityNodeInfo root) {
+        final int[] wh = screen();
+        // Сначала ищем именно scrubber (SeekBar ролика в Reels)
         AccessibilityNodeInfo n = find(root, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                if (id == null || !id.endsWith("/scrubber") || !x.isVisibleToUser()) return false;
                 AccessibilityNodeInfo.RangeInfo r = x.getRangeInfo();
-                if (r == null || r.getMax() <= r.getMin() || !x.isVisibleToUser()) return false;
-                // В ленте Reels соседние ролики тоже есть в дереве: берём только полосу на экране
-                android.graphics.Rect b = new android.graphics.Rect();
+                if (r == null || r.getMax() <= r.getMin()) return false;
+                Rect b = new Rect();
                 x.getBoundsInScreen(b);
-                int[] wh = screen();
-                return b.left >= 0 && b.right <= wh[0] && b.top >= 0 && b.bottom <= wh[1] && b.width() > wh[0] / 3;
+                return b.left >= 0 && b.right <= wh[0] && b.top >= 0 && b.bottom <= wh[1];
             }
         });
+        boolean isScrubber = (n != null);
+        if (n == null) {
+            n = find(root, new Match() {
+                public boolean ok(AccessibilityNodeInfo x) {
+                    AccessibilityNodeInfo.RangeInfo r = x.getRangeInfo();
+                    if (r == null || r.getMax() <= r.getMin() || !x.isVisibleToUser()) return false;
+                    // В ленте Reels соседние ролики тоже есть в дереве: берём только полосу на экране
+                    Rect b = new Rect();
+                    x.getBoundsInScreen(b);
+                    return b.left >= 0 && b.right <= wh[0] && b.top >= 0 && b.bottom <= wh[1] && b.width() > wh[0] / 3;
+                }
+            });
+        }
         if (n == null) return false;
         AccessibilityNodeInfo.RangeInfo r = n.getRangeInfo();
-        float v = (r.getCurrent() - r.getMin()) / (r.getMax() - r.getMin());
-        // Доверяем полосе, только если видели, как она растёт с небольшого значения:
-        // на экране бывают и другие «полосы», которые всегда стоят на максимуме.
+        float max = r.getMax(), min = r.getMin(), cur = r.getCurrent();
+        float v = (cur - min) / (max - min);
+        if (max >= 3000f && max <= 600000f) reelDurationMs = (long) max;
+        // Доверяем полосе, если это scrubber или если видели, как она растёт с небольшого значения
         if (firstProgress < 0) firstProgress = v;
-        if (!progressSeen && firstProgress < 0.9f && v > firstProgress + 0.02f) {
+        if (!progressSeen && ((isScrubber && max >= 3000f) || (firstProgress < 0.9f && v > firstProgress + 0.02f))) {
             progressSeen = true;
-            Journal.add("Нашёл полосу прогресса ролика");
+            Journal.add("Нашёл полосу прогресса ролика" + (reelDurationMs > 0 ? " (" + (reelDurationMs / 1000) + " с)" : ""));
         }
         long watched = SystemClock.elapsedRealtime() - reelStart;
-        boolean ended = progressSeen && watched > 4000 && (v >= 0.985f || (prevProgress > 0.8f && v < 0.2f));
+        boolean nearEnd = v >= 0.96f || (max >= 3000f && (max - cur) <= 900f);
+        boolean looped = prevProgress > 0.65f && v < 0.25f;
+        boolean ended = progressSeen && watched > 3500 && (nearEnd || looped);
         prevProgress = v;
         return ended;
     }
@@ -459,6 +596,8 @@ public class ReelService extends AccessibilityService {
                     else if (a.equals("repost")) doRepost();
                     else if (a.equals("readc")) doComments(false);
                     else if (a.equals("writec")) doComments(true);
+                    else if (a.equals("share")) doShare();
+                    else if (a.equals("dm_react")) doDmReactions();
                 } catch (Throwable t) {
                     Journal.add("Ошибка действия: " + t + " @ " + (t.getStackTrace().length > 0 ? t.getStackTrace()[0] : ""));
                 } finally {
@@ -469,8 +608,27 @@ public class ReelService extends AccessibilityService {
         }).start();
     }
 
-    /** Лайк двойным тапом по видео: так лайк только ставится, но никогда не снимается. */
+    /** Лайк двойным тапом по видео: не лайкает один и тот же ролик дважды. */
     void doLike() {
+        if (reelLiked || (curReelKey.length() > 0 && likedReels.contains(curReelKey))) {
+            Journal.add("Лайк: этот ролик уже лайкнут, пропускаю");
+            return;
+        }
+        AccessibilityNodeInfo likeBtn = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/like_button") && x.isVisibleToUser();
+            }
+        });
+        if (likeBtn != null) {
+            String lb = label(likeBtn);
+            if (likeBtn.isSelected() || lb.contains("не нравится") || lb.contains("unlike") || lb.contains("убрать отметку")) {
+                reelLiked = true;
+                rememberReel(likedReels, curReelKey);
+                Journal.add("Лайк: уже стоит, пропускаю");
+                return;
+            }
+        }
         int[] wh = screen();
         float x = wh[0] * 0.45f, y = wh[1] * 0.42f;
         Path p1 = new Path(); p1.moveTo(x, y);
@@ -481,10 +639,16 @@ public class ReelService extends AccessibilityService {
                 .build();
         dispatchGesture(g, null, null);
         sleep(800);
+        reelLiked = true;
+        rememberReel(likedReels, curReelKey);
         Journal.add("❤ Лайк");
     }
 
     void doRepost() {
+        if (reelReposted || (curReelKey.length() > 0 && repostedReels.contains(curReelKey))) {
+            Journal.add("Репост: этот ролик уже репостнут, пропускаю");
+            return;
+        }
         AccessibilityNodeInfo b = findAll(new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String s = label(x);
@@ -508,7 +672,381 @@ public class ReelService extends AccessibilityService {
         sleep(1500);
         closePopup(null);
         if (shareSheetOpen()) { Journal.add("Репост: открылось «Поделиться», закрываю"); performGlobalAction(GLOBAL_ACTION_BACK); sleep(1200); ensureReels(); return; }
+        reelReposted = true;
+        rememberReel(repostedReels, curReelKey);
         Journal.add("🔁 Репост");
+    }
+
+    /** Отправка текущего рилса случайному другу из списка в настройках. */
+    void doShare() {
+        if (reelShared || (curReelKey.length() > 0 && sharedReels.contains(curReelKey))) {
+            Journal.add("Отправка: этот ролик уже отправлен, пропускаю");
+            return;
+        }
+        List<String> friends = p.friends();
+        if (friends.isEmpty()) {
+            Journal.add("Отправка: список друзей пуст");
+            return;
+        }
+        int idx = rnd.nextInt(friends.size());
+        if (friends.size() > 1 && idx == lastFriendIdx) idx = (idx + 1) % friends.size();
+        lastFriendIdx = idx;
+        final String friend = friends.get(idx);
+
+        AccessibilityNodeInfo shareBtn = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                if (id != null && id.endsWith("/direct_share_button")) return x.isVisibleToUser();
+                String s = label(x);
+                return x.isVisibleToUser() && (s.equals("поделиться") || s.equals("share"));
+            }
+        });
+        if (shareBtn == null) { Journal.add("Отправка: кнопка «Поделиться» не найдена"); return; }
+        click(shareBtn);
+        sleep(2200);
+
+        // Сначала ищем друга среди видимых недавних контактов, иначе вводим в поиск
+        AccessibilityNodeInfo contact = findContactNode(friend);
+        if (contact == null && running) {
+            AccessibilityNodeInfo search = findInput();
+            if (search != null) {
+                click(search);
+                sleep(700);
+                search = findInput();
+                if (search == null) search = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (search != null) {
+                    Bundle args = new Bundle();
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, friend);
+                    search.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                    sleep(2000);
+                    contact = findContactNode(friend);
+                }
+            }
+        }
+
+        if (contact == null || !running) {
+            Journal.add("Отправка: контакт @" + friend + " не найден");
+            closeSheet();
+            return;
+        }
+
+        // Проверяем, есть ли кнопка «Отправить» на той же строке, иначе выбираем контакт и жмём общую «Отправить»
+        Rect cb = new Rect();
+        contact.getBoundsInScreen(cb);
+        final int cy = cb.centerY();
+        AccessibilityNodeInfo rowSend = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                if (!x.isVisibleToUser()) return false;
+                String s = label(x);
+                if (!s.equals("отправить") && !s.equals("send")) return false;
+                Rect r = new Rect();
+                x.getBoundsInScreen(r);
+                return Math.abs(r.centerY() - cy) < 80;
+            }
+        });
+        if (rowSend != null) {
+            click(rowSend);
+            sleep(1400);
+        } else {
+            tap(contact);
+            sleep(1200);
+            AccessibilityNodeInfo sendBtn = findAll(new Match() {
+                public boolean ok(AccessibilityNodeInfo x) {
+                    if (!x.isVisibleToUser()) return false;
+                    String s = label(x);
+                    return s.equals("отправить") || s.equals("send")
+                            || s.equals("отправить отдельно") || s.equals("send separately");
+                }
+            });
+            if (sendBtn != null) {
+                click(sendBtn);
+                sleep(1500);
+            } else {
+                Journal.add("Отправка: кнопка «Отправить» не найдена для @" + friend);
+                closeSheet();
+                return;
+            }
+        }
+        reelShared = true;
+        rememberReel(sharedReels, curReelKey);
+        Journal.add("📤 Отправил рилс @" + friend);
+        closeSheet();
+    }
+
+    AccessibilityNodeInfo findContactNode(final String username) {
+        final String target = username.toLowerCase();
+        return findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                if (!x.isVisibleToUser()) return false;
+                String cls = String.valueOf(x.getClassName());
+                if (x.isEditable() || cls.contains("EditText")) return false;
+                String s = label(x);
+                if (s.equals(target) || s.contains(target)) return true;
+                CharSequence t = x.getText();
+                if (t != null && t.toString().trim().toLowerCase().contains(target)) return true;
+                return false;
+            }
+        });
+    }
+
+    /** Проверка Директа: на каждый новый присланный рилс ставим случайную реакцию 😂 / ❤️ / 🔥. */
+    void doDmReactions() {
+        AccessibilityNodeInfo dmTab = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                if (!x.isVisibleToUser()) return false;
+                String id = x.getViewIdResourceName();
+                if (id != null && (id.endsWith("/direct_tab") || id.endsWith("/action_bar_inbox_button"))) return true;
+                String s = label(x);
+                return s.startsWith("сообщения") || s.startsWith("direct") || s.startsWith("messenger");
+            }
+        });
+        if (dmTab == null) {
+            Journal.add("Директ: кнопка сообщений не найдена");
+            return;
+        }
+        tap(dmTab);
+        sleep(2500);
+
+        int reactedTotal = 0;
+        int chatsChecked = 0;
+        final List<String> visitedChats = new ArrayList<String>();
+
+        while (running && chatsChecked < 3 && !inCall() && igRoot() != null) {
+            AccessibilityNodeInfo chatRow = findUnreadReelChat(visitedChats);
+            if (chatRow == null) break;
+            String rowKey = chatRowSignature(chatRow);
+            visitedChats.add(rowKey);
+            chatsChecked++;
+
+            tap(chatRow);
+            sleep(2300);
+
+            String chatTitle = detectChatTitle();
+            List<AccessibilityNodeInfo> cards = findIncomingReelCards();
+            for (int i = 0; i < cards.size() && running && !inCall(); i++) {
+                AccessibilityNodeInfo card = cards.get(i);
+                String msgKey = chatTitle + "|" + cardSignature(card);
+                if (p.isDmReacted(msgKey)) continue;
+                if (hasReactionNear(card)) {
+                    p.markDmReacted(msgKey);
+                    continue;
+                }
+                String used = reactToCard(card);
+                if (used != null) {
+                    p.markDmReacted(msgKey);
+                    reactedTotal++;
+                    Journal.add("Директ (" + chatTitle + "): реакция " + used);
+                }
+            }
+
+            // Выходим из чата обратно в список Директа
+            performGlobalAction(GLOBAL_ACTION_BACK);
+            sleep(1600);
+        }
+
+        if (reactedTotal == 0) Journal.add("Директ: новых рилсов для реакции не нашлось");
+        ensureReels();
+    }
+
+    AccessibilityNodeInfo findUnreadReelChat(final List<String> visited) {
+        AccessibilityNodeInfo root = igRoot();
+        if (root == null) return null;
+        final int[] wh = screen();
+        ArrayDeque<AccessibilityNodeInfo> q = new ArrayDeque<AccessibilityNodeInfo>();
+        q.add(root);
+        int seen = 0;
+        while (!q.isEmpty() && seen < 2500) {
+            AccessibilityNodeInfo n = q.poll();
+            seen++;
+            if (n == null || !n.isVisibleToUser()) continue;
+            String id = n.getViewIdResourceName();
+            boolean isRow = id != null && (id.contains("row_inbox_container") || id.contains("inbox_thread") || id.contains("thread_row"));
+            if (!isRow && n.isClickable()) {
+                Rect r = new Rect();
+                n.getBoundsInScreen(r);
+                if (r.width() > wh[0] * 0.7 && r.height() >= 100 && r.height() <= 380 && r.top > wh[1] * 0.15 && r.bottom < wh[1] * 0.88) {
+                    isRow = true;
+                }
+            }
+            if (isRow && isUnreadOrReelChatRow(n)) {
+                String sig = chatRowSignature(n);
+                if (!visited.contains(sig)) return n;
+            }
+            for (int i = 0; i < n.getChildCount(); i++) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) q.add(c);
+            }
+        }
+        return null;
+    }
+
+    static boolean isUnreadOrReelChatRow(AccessibilityNodeInfo row) {
+        StringBuilder sb = new StringBuilder();
+        collectText(row, sb, 0);
+        String all = sb.toString().toLowerCase();
+        boolean unread = all.contains("непрочитан") || all.contains("unread")
+                || all.contains("новое сообщение") || all.contains("new message")
+                || hasChildIdContaining(row, "unread") || hasChildIdContaining(row, "blue_dot");
+        if (!unread) return false;
+        // Если явно указано, что это не рилс (например, звонок) — всё равно можно зайти, если текст про видео/рилс/сообщение
+        return true;
+    }
+
+    static boolean hasChildIdContaining(AccessibilityNodeInfo root, final String part) {
+        return find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.toLowerCase().contains(part) && x.isVisibleToUser();
+            }
+        }) != null;
+    }
+
+    static void collectText(AccessibilityNodeInfo n, StringBuilder sb, int depth) {
+        if (n == null || depth > 8 || sb.length() > 600) return;
+        if (n.getContentDescription() != null) sb.append(n.getContentDescription()).append(' ');
+        if (n.getText() != null) sb.append(n.getText()).append(' ');
+        for (int i = 0; i < n.getChildCount(); i++) collectText(n.getChild(i), sb, depth + 1);
+    }
+
+    static String chatRowSignature(AccessibilityNodeInfo row) {
+        StringBuilder sb = new StringBuilder();
+        collectText(row, sb, 0);
+        String s = sb.toString().trim();
+        return s.length() > 100 ? s.substring(0, 100) : s;
+    }
+
+    String detectChatTitle() {
+        AccessibilityNodeInfo t = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && (id.contains("header_title") || id.contains("thread_title")) && x.isVisibleToUser()
+                        && x.getText() != null && x.getText().length() > 0;
+            }
+        });
+        return t != null && t.getText() != null ? t.getText().toString().trim() : "чат";
+    }
+
+    List<AccessibilityNodeInfo> findIncomingReelCards() {
+        List<AccessibilityNodeInfo> out = new ArrayList<AccessibilityNodeInfo>();
+        AccessibilityNodeInfo root = igRoot();
+        if (root == null) return out;
+        int[] wh = screen();
+        ArrayDeque<AccessibilityNodeInfo> q = new ArrayDeque<AccessibilityNodeInfo>();
+        q.add(root);
+        int seen = 0;
+        while (!q.isEmpty() && seen < 2500) {
+            AccessibilityNodeInfo n = q.poll();
+            seen++;
+            if (n == null || !n.isVisibleToUser()) continue;
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            // Входящая карточка рилса: слева (left < 35% ширины), крупная, в зоне ленты сообщений
+            if (r.left < wh[0] * 0.35 && r.width() > wh[0] * 0.25 && r.width() < wh[0] * 0.85
+                    && r.height() > wh[1] * 0.14 && r.height() < wh[1] * 0.65
+                    && r.top > wh[1] * 0.12 && r.bottom < wh[1] * 0.88) {
+                String id = n.getViewIdResourceName();
+                String idLow = id != null ? id.toLowerCase() : "";
+                StringBuilder sb = new StringBuilder();
+                collectText(n, sb, 0);
+                String txt = sb.toString().toLowerCase();
+                boolean looksLikeReel = idLow.contains("clip") || idLow.contains("reel") || idLow.contains("xma")
+                        || txt.contains("reels") || txt.contains("рилс") || txt.contains("видео") || txt.contains("video");
+                if (looksLikeReel) {
+                    // Не добавляем вложенные дубликаты с тем же центром
+                    boolean dup = false;
+                    for (AccessibilityNodeInfo prev : out) {
+                        Rect pr = new Rect();
+                        prev.getBoundsInScreen(pr);
+                        if (Math.abs(pr.centerY() - r.centerY()) < 100) { dup = true; break; }
+                    }
+                    if (!dup) out.add(n);
+                    continue;
+                }
+            }
+            for (int i = 0; i < n.getChildCount(); i++) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) q.add(c);
+            }
+        }
+        return out;
+    }
+
+    static String cardSignature(AccessibilityNodeInfo card) {
+        StringBuilder sb = new StringBuilder();
+        collectText(card, sb, 0);
+        String s = sb.toString().trim();
+        if (s.length() > 100) s = s.substring(0, 100);
+        if (s.length() == 0) {
+            Rect r = new Rect();
+            card.getBoundsInScreen(r);
+            s = r.width() + "x" + r.height();
+        }
+        return s;
+    }
+
+    boolean hasReactionNear(AccessibilityNodeInfo card) {
+        final Rect cb = new Rect();
+        card.getBoundsInScreen(cb);
+        return findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                if (!x.isVisibleToUser()) return false;
+                String id = x.getViewIdResourceName();
+                String s = label(x);
+                boolean isReact = (id != null && id.toLowerCase().contains("reaction"))
+                        || s.contains("реакц") || s.contains("reaction")
+                        || s.equals("😂") || s.equals("❤️") || s.equals("❤") || s.equals("🔥");
+                if (!isReact) return false;
+                Rect r = new Rect();
+                x.getBoundsInScreen(r);
+                return r.top >= cb.top - 40 && r.bottom <= cb.bottom + 120;
+            }
+        }) != null;
+    }
+
+    String reactToCard(AccessibilityNodeInfo card) {
+        Rect r = new Rect();
+        card.getBoundsInScreen(r);
+        float cx = r.exactCenterX(), cy = r.exactCenterY();
+        // Долгое нажатие открывает панель реакций
+        Path lpth = new Path();
+        lpth.moveTo(cx, cy);
+        gesture(lpth, 0, 750);
+        sleep(1400);
+
+        // Пробуем случайный порядок из 😂, ❤️, 🔥 (если выбранный есть на панели — жмём его)
+        int start = rnd.nextInt(DM_EMOJIS.length);
+        for (int k = 0; k < DM_EMOJIS.length; k++) {
+            final String emo = DM_EMOJIS[(start + k) % DM_EMOJIS.length];
+            final String alt = "❤️".equals(emo) ? "❤" : emo;
+            AccessibilityNodeInfo emoNode = findAll(new Match() {
+                public boolean ok(AccessibilityNodeInfo x) {
+                    if (!x.isVisibleToUser()) return false;
+                    CharSequence t = x.getText();
+                    CharSequence d = x.getContentDescription();
+                    String ts = t != null ? t.toString() : "";
+                    String ds = d != null ? d.toString() : "";
+                    return ts.contains(emo) || ds.contains(emo) || ts.contains(alt) || ds.contains(alt);
+                }
+            });
+            if (emoNode != null) {
+                click(emoNode);
+                sleep(1000);
+                return emo;
+            }
+        }
+
+        // Если панель реакций не видна службе — закрываем контекстное меню и ставим ❤️ двойным тапом
+        performGlobalAction(GLOBAL_ACTION_BACK);
+        sleep(1000);
+        Path p1 = new Path(); p1.moveTo(cx, cy);
+        Path p2 = new Path(); p2.moveTo(cx, cy);
+        GestureDescription g = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p1, 0, 40))
+                .addStroke(new GestureDescription.StrokeDescription(p2, 140, 40))
+                .build();
+        dispatchGesture(g, null, null);
+        sleep(900);
+        return "❤️";
     }
 
     void doComments(boolean write) {
@@ -622,7 +1160,10 @@ public class ReelService extends AccessibilityService {
 
     /** Видны кнопки текущего ролика (значит, поверх ничего не открыто). */
     boolean reelButtonsVisible() {
-        AccessibilityNodeInfo r = igRoot();
+        return reelButtonsVisible(igRoot());
+    }
+
+    boolean reelButtonsVisible(AccessibilityNodeInfo r) {
         return r != null && find(r, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
@@ -641,7 +1182,7 @@ public class ReelService extends AccessibilityService {
         }) != null;
     }
 
-    boolean inReels() { return pagerVisible() && !shareSheetOpen(); }
+    boolean inReels() { return pagerVisible() && reelButtonsVisible() && !shareSheetOpen(); }
 
     boolean shareSheetOpen() {
         return findAll(new Match() {
@@ -654,13 +1195,14 @@ public class ReelService extends AccessibilityService {
 
     long lastEnsure;
 
-    /** Если ушли из Reels внутри Instagram — жмём вкладку Reels. Instagram сами не открываем (вдруг звонок). */
+    /** Если ушли из Reels или открыта шторка поверх Reels — возвращаемся. Instagram сами не открываем (вдруг звонок). */
     void ensureReels() {
         lastEnsure = SystemClock.elapsedRealtime();
-        for (int attempt = 0; attempt < 2; attempt++) {
-            if (inReels()) return;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (inReels() || inCall()) return;
             AccessibilityNodeInfo r = igRoot();
             if (r == null) return; // Instagram не на экране: просто ждём
+            if (closePopup(r)) { sleep(1000); continue; }
             if (shareSheetOpen()) { performGlobalAction(GLOBAL_ACTION_BACK); sleep(1300); continue; }
             AccessibilityNodeInfo tab = find(r, new Match() {
                 public boolean ok(AccessibilityNodeInfo x) {
@@ -668,8 +1210,25 @@ public class ReelService extends AccessibilityService {
                     return id != null && id.endsWith("/clips_tab");
                 }
             });
-            if (tab != null && !tab.isSelected()) { Journal.add("Возвращаюсь во вкладку Reels"); tap(tab); sleep(2500); continue; }
-            return; // вкладка Reels уже выбрана — ничего не жмём, чтобы не уйти дальше
+            if (tab != null && !tab.isSelected()) {
+                Journal.add("Возвращаюсь во вкладку Reels");
+                tap(tab);
+                sleep(2500);
+                continue;
+            }
+            if (tab != null && tab.isSelected() && !reelButtonsVisible(r)) {
+                // Вкладка Reels выбрана, но кнопок ролика нет -> открыта шторка комментариев или меню
+                Journal.add("Закрываю шторку поверх Reels");
+                closeSheet();
+                continue;
+            }
+            if (tab == null) {
+                // Вложенный экран внутри Instagram (например, чат Директа): аккуратно жмём Назад
+                performGlobalAction(GLOBAL_ACTION_BACK);
+                sleep(1500);
+                continue;
+            }
+            return;
         }
     }
 

@@ -3,13 +3,22 @@ package app.reelpilot;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** Все настройки приложения в одном месте. */
 public class Prefs {
-    public static final String[] ACTIONS = {"like", "repost", "readc", "writec"};
+    public static final String[] ACTIONS = {"like", "repost", "readc", "writec", "share", "dm_react"};
     public static final String[] ACTION_TITLES = {
-            "Лайк", "Репост", "Открыть и полистать комментарии", "Написать комментарий из списка"};
+            "Лайк",
+            "Репост",
+            "Открыть и полистать комментарии",
+            "Написать комментарий из списка",
+            "Отправить рилс другу",
+            "Реакции на рилсы в Директе"
+    };
+    public static final String DEFAULT_FRIENDS = "tourist_n1\nsofiya_zhidikova";
 
     private final SharedPreferences sp;
 
@@ -18,8 +27,16 @@ public class Prefs {
     }
 
     public boolean on(String a) { return sp.getBoolean(a + "_on", !a.equals("writec")); }
-    public int min(String a) { return sp.getInt(a + "_min", 180); }
-    public int max(String a) { return sp.getInt(a + "_max", 360); }
+
+    public int min(String a) {
+        int def = "dm_react".equals(a) ? 600 : ("share".equals(a) ? 300 : 180);
+        return sp.getInt(a + "_min", def);
+    }
+
+    public int max(String a) {
+        int def = "dm_react".equals(a) ? 1200 : ("share".equals(a) ? 600 : 360);
+        return sp.getInt(a + "_max", def);
+    }
 
     public void setAction(String a, boolean on, int min, int max) {
         if (min < 10) min = 10;
@@ -53,5 +70,32 @@ public class Prefs {
             if (t.length() > 0) out.add(t);
         }
         return out;
+    }
+
+    public String friendsRaw() { return sp.getString("friends", DEFAULT_FRIENDS); }
+    public void setFriends(String s) { sp.edit().putString("friends", s).apply(); }
+
+    public List<String> friends() {
+        List<String> out = new ArrayList<String>();
+        for (String line : friendsRaw().split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("@")) t = t.substring(1).trim();
+            if (t.length() > 0) out.add(t);
+        }
+        return out;
+    }
+
+    /** Ключи сообщений в Директе, на которые уже поставили реакцию (храним до 200 последних). */
+    public boolean isDmReacted(String key) {
+        Set<String> s = sp.getStringSet("dm_reacted", null);
+        return s != null && s.contains(key);
+    }
+
+    public void markDmReacted(String key) {
+        Set<String> cur = sp.getStringSet("dm_reacted", null);
+        Set<String> next = cur == null ? new HashSet<String>() : new HashSet<String>(cur);
+        if (next.size() > 200) next.clear();
+        next.add(key);
+        sp.edit().putStringSet("dm_reacted", next).apply();
     }
 }

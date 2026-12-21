@@ -1,0 +1,60 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build and sign ReelPilot.apk
+        run: |
+          set -e
+          SDK="$ANDROID_HOME"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          PL=$(ls -d "$SDK"/platforms/android-34 "$SDK"/platforms/android-* 2>/dev/null | head -n 1)
+          echo "Using build-tools: $BT"
+          echo "Using platform: $PL"
+
+          VC=$(grep -o 'version-code [0-9]*' build.sh | grep -o '[0-9]*')
+          VN=$(grep -o 'version-name [0-9.]*' build.sh | awk '{print $2}')
+
+          rm -rf build && mkdir -p build/gen build/classes build/dex
+          "$BT/aapt" package -f -m -J build/gen -M AndroidManifest.xml -S res -I "$PL/android.jar" \
+            --min-sdk-version 24 --target-sdk-version 34 --version-code "$VC" --version-name "$VN" \
+            -F build/app.unsigned.apk
+
+          javac -nowarn -Xlint:-options --release 8 -classpath "$PL/android.jar" -encoding UTF-8 -d build/classes \
+            $(find build/gen src -name '*.java')
+
+          "$BT/d8" --min-api 24 --lib "$PL/android.jar" --output build/dex $(find build/classes -name '*.class')
+          cp build/dex/classes.dex build/classes.dex
+          (cd build && "$BT/aapt" add -f app.unsigned.apk classes.dex >/dev/null)
+          "$BT/zipalign" -f 4 build/app.unsigned.apk build/app.aligned.apk
+
+          if [ -n "${{ secrets.SIGNING_KEY_B64 }}" ]; then
+            echo "${{ secrets.SIGNING_KEY_B64 }}" | base64 -d > key.jks
+          else
+            keytool -genkeypair -keystore key.jks -storepass reelpilot -keypass reelpilot -alias rp \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ReelPilot"
+          fi
+
+          "$BT/apksigner" sign --ks key.jks --ks-pass pass:reelpilot --key-pass pass:reelpilot \
+            --out build/ReelPilot.apk build/app.aligned.apk
+          "$BT/apksigner" verify --print-certs build/ReelPilot.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReelPilot-apk
+          path: build/ReelPilot.apk
