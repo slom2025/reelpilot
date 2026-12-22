@@ -71,6 +71,9 @@ public class ReelService extends AccessibilityService {
     boolean reelLiked;
     boolean reelReposted;
     boolean reelShared;
+    boolean reelCommented;
+    String pendingKey = "";
+    int pendingKeyTicks = 0;
     long noButtonsSince;
     final List<int[]> startSigs = new ArrayList<int[]>();
     boolean diverged;
@@ -323,13 +326,28 @@ public class ReelService extends AccessibilityService {
         }
         noButtonsSince = 0;
 
-        // Определяем текущий ролик: если он сменился (автопрокрутка или свайп), обновляем состояние
+        // Определяем текущий ролик.
+        // Когда листаем сами (selfScroll=true), таймер сбрасывается ТОЛЬКО в next() —
+        // никогда не сбрасываем его из-за мигания соседних узлов в ViewPager!
         String key = detectReelKey(root);
         if (key.length() > 0) {
-            if (curReelKey.length() == 0) curReelKey = key;
-            else if (!curReelKey.equals(key)) {
-                resetReel();
+            if (curReelKey.length() == 0) {
                 curReelKey = key;
+                pendingKey = "";
+                pendingKeyTicks = 0;
+            } else if (!p.selfScroll() && !curReelKey.equals(key)) {
+                if (key.equals(pendingKey)) {
+                    if (++pendingKeyTicks >= 3) {
+                        resetReel();
+                        curReelKey = key;
+                    }
+                } else {
+                    pendingKey = key;
+                    pendingKeyTicks = 1;
+                }
+            } else {
+                pendingKey = "";
+                pendingKeyTicks = 0;
             }
         }
 
@@ -409,6 +427,9 @@ public class ReelService extends AccessibilityService {
         reelLiked = false;
         reelReposted = false;
         reelShared = false;
+        reelCommented = false;
+        pendingKey = "";
+        pendingKeyTicks = 0;
         noButtonsSince = 0;
         startSigs.clear();
         diverged = false;
@@ -418,24 +439,32 @@ public class ReelService extends AccessibilityService {
         progressSeen = false;
     }
 
-    static String detectReelKey(AccessibilityNodeInfo root) {
+    String detectReelKey(AccessibilityNodeInfo root) {
         if (root == null) return "";
-        AccessibilityNodeInfo media = find(root, new Match() {
+        final int[] wh = screen();
+        // Берём имя автора строго внутри текущего экрана (в ViewPager бывают соседние ролики)
+        AccessibilityNodeInfo author = find(root, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
-                return id != null && id.endsWith("/clips_media_component") && x.isVisibleToUser()
-                        && x.getContentDescription() != null && x.getContentDescription().length() > 0;
+                if (id == null || !id.endsWith("/clips_author_username") || !x.isVisibleToUser()) return false;
+                Rect b = new Rect();
+                x.getBoundsInScreen(b);
+                return b.left >= 0 && b.right <= wh[0] && b.top >= 0 && b.bottom <= wh[1];
             }
         });
-        String s = media != null ? media.getContentDescription().toString().trim() : "";
+        String s = author != null ? label(author) : "";
         if (s.length() == 0) {
-            AccessibilityNodeInfo author = find(root, new Match() {
+            AccessibilityNodeInfo media = find(root, new Match() {
                 public boolean ok(AccessibilityNodeInfo x) {
                     String id = x.getViewIdResourceName();
-                    return id != null && id.endsWith("/clips_author_username") && x.isVisibleToUser();
+                    if (id == null || !id.endsWith("/clips_media_component") || !x.isVisibleToUser()) return false;
+                    if (x.getContentDescription() == null || x.getContentDescription().length() == 0) return false;
+                    Rect b = new Rect();
+                    x.getBoundsInScreen(b);
+                    return b.left >= 0 && b.right <= wh[0] && b.top >= 0 && b.bottom <= wh[1];
                 }
             });
-            if (author != null) s = label(author);
+            if (media != null) s = media.getContentDescription().toString().trim();
         }
         if (s.length() > 120) s = s.substring(0, 120);
         return s;
@@ -1111,6 +1140,10 @@ public class ReelService extends AccessibilityService {
     }
 
     void doComments(boolean write) {
+        if (reelCommented && !write) {
+            Journal.add("Комменты: в этом ролике уже открывал, пропускаю");
+            return;
+        }
         AccessibilityNodeInfo b = findAll(new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String s = label(x);
@@ -1122,14 +1155,14 @@ public class ReelService extends AccessibilityService {
         });
         if (b == null) { Journal.add("Комменты: кнопка не найдена"); return; }
         click(b);
-        sleep(2200);
+        sleep(1400);
         if (reelButtonsVisible() && findInput() == null) { Journal.add("Комменты: окно не открылось"); return; }
 
-        // Листаем комментарии
-        int scrolls = 2 + rnd.nextInt(3);
+        // Листаем комментарии (2-3 живых свайпа)
+        int scrolls = 2 + rnd.nextInt(2);
         for (int i = 0; i < scrolls && running; i++) {
             scrollComments();
-            sleep(2500 + rnd.nextInt(2500));
+            sleep(1100 + rnd.nextInt(1200));
         }
 
         if (write && running) {
@@ -1144,6 +1177,7 @@ public class ReelService extends AccessibilityService {
             }
         }
         closeSheet();
+        reelCommented = true;
         Journal.add(write ? "💬 Комменты: открыл, полистал, написал" : "💬 Комменты: открыл и полистал");
     }
 
@@ -1181,9 +1215,9 @@ public class ReelService extends AccessibilityService {
         // Только жестом: список комментариев не виден службе, а «прокрутить список» может задеть скрытую ленту
         int[] wh = screen();
         Path path = new Path();
-        path.moveTo(wh[0] * 0.5f, wh[1] * 0.82f);
-        path.lineTo(wh[0] * 0.5f, wh[1] * 0.58f);
-        gesture(path, 0, 450);
+        path.moveTo(wh[0] * 0.5f, wh[1] * 0.80f);
+        path.lineTo(wh[0] * 0.5f, wh[1] * 0.45f);
+        gesture(path, 0, 260);
     }
 
     /** Окошки Instagram вроде «Вы сделали репост…»: жмём «Закрыть» (никогда не «Отменить»). */
