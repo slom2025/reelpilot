@@ -24,6 +24,7 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -55,8 +56,9 @@ public class ReelService extends AccessibilityService {
     volatile boolean busy = false;      // идёт действие (лайк/комменты и т.п.)
     boolean swiping = false;
 
-    // Плавающая кнопка
+    // Плавающая панель
     WindowManager wm;
+    LinearLayout overlay;
     TextView btn;
     WindowManager.LayoutParams lp;
 
@@ -83,6 +85,7 @@ public class ReelService extends AccessibilityService {
     final LinkedHashSet<String> repostedReels = new LinkedHashSet<String>();
     final LinkedHashSet<String> sharedReels = new LinkedHashSet<String>();
     int lastFriendIdx = -1;
+    boolean dmReactNext = true;
     static final String[] DM_EMOJIS = {"😂", "❤️", "🔥"};
 
     // Скриншоты для определения конца ролика
@@ -134,7 +137,7 @@ public class ReelService extends AccessibilityService {
     public void onDestroy() {
         running = false;
         h.removeCallbacksAndMessages(null);
-        try { if (btn != null) wm.removeView(btn); } catch (Throwable ignored) { }
+        try { if (overlay != null) wm.removeView(overlay); } catch (Throwable ignored) { }
         instance = null;
         super.onDestroy();
     }
@@ -143,14 +146,30 @@ public class ReelService extends AccessibilityService {
 
     void showButton() {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        btn = new TextView(this);
-        btn.setTextColor(Color.WHITE);
-        btn.setTextSize(15);
-        btn.setPadding(32, 20, 32, 20);
+        overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.HORIZONTAL);
+        overlay.setGravity(Gravity.CENTER_VERTICAL);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(60);
         bg.setColor(0xCC222222);
-        btn.setBackground(bg);
+        overlay.setBackground(bg);
+
+        btn = new TextView(this);
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(15);
+        btn.setPadding(32, 20, 24, 20);
+        overlay.addView(btn);
+
+        TextView dumpBtn = new TextView(this);
+        dumpBtn.setText("📷");
+        dumpBtn.setTextColor(Color.WHITE);
+        dumpBtn.setTextSize(16);
+        dumpBtn.setPadding(20, 20, 28, 20);
+        dumpBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { dumpScreen(); }
+        });
+        overlay.addView(dumpBtn);
+
         lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -173,8 +192,8 @@ public class ReelService extends AccessibilityService {
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         float dx = ev.getRawX() - sx, dy = ev.getRawY() - sy;
-                        if (Math.abs(dx) > 15 || Math.abs(dy) > 15) { moved = true; h.removeCallbacks(longPress); }
-                        if (moved) { lp.x = ox + (int) dx; lp.y = oy + (int) dy; wm.updateViewLayout(btn, lp); }
+                        if (Math.abs(dx) > 35 || Math.abs(dy) > 35) { moved = true; h.removeCallbacks(longPress); }
+                        if (moved) { lp.x = ox + (int) dx; lp.y = oy + (int) dy; wm.updateViewLayout(overlay, lp); }
                         return true;
                     case MotionEvent.ACTION_UP:
                         h.removeCallbacks(longPress);
@@ -184,16 +203,16 @@ public class ReelService extends AccessibilityService {
                 return false;
             }
         });
-        wm.addView(btn, lp);
+        wm.addView(overlay, lp);
         updateButton("▶ Старт");
     }
 
     void updateButton(String text) {
-        if (btn == null) return;
+        if (btn == null || overlay == null) return;
         btn.setText(text);
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
         if (running) flags |= WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON; // экран не гаснет, пока работаем
-        if (lp.flags != flags) { lp.flags = flags; try { wm.updateViewLayout(btn, lp); } catch (Throwable ignored) { } }
+        if (lp.flags != flags) { lp.flags = flags; try { wm.updateViewLayout(overlay, lp); } catch (Throwable ignored) { } }
     }
 
     void toggle() {
@@ -845,8 +864,16 @@ public class ReelService extends AccessibilityService {
                     p.markDmReacted(msgKey);
                     continue;
                 }
+                // Ставим реакции через один новый рилс, чтобы выглядело естественно
+                if (!dmReactNext) {
+                    dmReactNext = true;
+                    p.markDmReacted(msgKey);
+                    Journal.add("Директ (" + chatTitle + "): пропустил рилс (через 1)");
+                    continue;
+                }
                 String used = reactToMessage(msg);
                 if (used != null) {
+                    dmReactNext = false;
                     p.markDmReacted(msgKey);
                     reactedTotal++;
                     Journal.add("Директ (" + chatTitle + "): реакция " + used);

@@ -29,12 +29,15 @@ public class Prefs {
     public boolean on(String a) { return sp.getBoolean(a + "_on", !a.equals("writec")); }
 
     public int min(String a) {
-        int def = "dm_react".equals(a) ? 600 : ("share".equals(a) ? 300 : 180);
+        int def = "dm_react".equals(a) ? 600
+                : (("like".equals(a) || "repost".equals(a) || "share".equals(a)) ? 300 : 180);
         return sp.getInt(a + "_min", def);
     }
 
     public int max(String a) {
-        int def = "dm_react".equals(a) ? 1200 : ("share".equals(a) ? 600 : 360);
+        int def = "dm_react".equals(a) ? 1200
+                : ("share".equals(a) ? 600
+                : (("like".equals(a) || "repost".equals(a)) ? 480 : 360));
         return sp.getInt(a + "_max", def);
     }
 

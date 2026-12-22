@@ -140,7 +140,7 @@ public class MainActivity extends Activity {
                 Toast.makeText(MainActivity.this, "Скопировано, вставь в чат", Toast.LENGTH_SHORT).show();
             }
         });
-        text("Если что-то не нажимается: открой рилс, подержи палец на плавающей кнопке 1 секунду (запишется экран), потом нажми кнопку выше.");
+        text("Если что-то не нажимается: на нужном экране нажми кнопку 📷 рядом с «Старт» (запишется экран), потом нажми кнопку выше.");
         log = text("");
         log.setTextSize(12);
         log.setTypeface(Typeface.MONOSPACE);
