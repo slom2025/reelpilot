@@ -44,9 +44,9 @@ public class ReelService extends AccessibilityService {
     static volatile ReelService instance;
 
     // Пороги сравнения кадров (средняя разница яркости 0..255)
-    static final float MATCH = 9f;      // кадр «такой же, как в начале ролика»
-    static final float DIVERGE = 20f;   // кадр «точно уже другой»
-    static final int START_FRAMES = 6;  // сколько кадров начала ролика запоминаем
+    static final float MATCH = 11f;     // кадр «такой же, как в начале ролика»
+    static final float DIVERGE = 18f;   // кадр «точно уже другой»
+    static final int START_FRAMES = 3;  // сколько кадров начала ролика запоминаем
 
     final Handler h = new Handler(Looper.getMainLooper());
     final Random rnd = new Random();
@@ -367,10 +367,11 @@ public class ReelService extends AccessibilityService {
         // 4) Страховка: максимум времени на рилс
         if (watched > p.maxWatch() * 1000L) { Journal.add("Достигнут максимум " + p.maxWatch() + " с, листаю"); next(); return; }
 
-        // 5) Конец ролика по повтору кадров
+        // 5) Конец ролика по повтору кадров (или по таймеру, если у короткого ролика нет полосы прогресса)
         if (shotsOk) {
-            if (!diverged && watched > Math.max(25000, fallbackMs) && !progressSeen) {
-                Journal.add("Картинка почти не меняется (статичный ролик), листаю");
+            if (!progressSeen && watched > Math.max(25000, fallbackMs)) {
+                Journal.add((diverged ? "Ролик без полосы прогресса, смотрел " : "Картинка почти не меняется, смотрел ")
+                        + watched / 1000 + " с, листаю");
                 next();
                 return;
             }
