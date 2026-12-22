@@ -59,7 +59,7 @@ public class ReelService extends AccessibilityService {
     // Плавающая панель
     WindowManager wm;
     LinearLayout overlay;
-    TextView btn;
+    TextView btn, dumpBtn;
     WindowManager.LayoutParams lp;
 
     // Состояние текущего рилса
@@ -160,7 +160,7 @@ public class ReelService extends AccessibilityService {
         btn.setPadding(32, 20, 24, 20);
         overlay.addView(btn);
 
-        TextView dumpBtn = new TextView(this);
+        dumpBtn = new TextView(this);
         dumpBtn.setText("📷");
         dumpBtn.setTextColor(Color.WHITE);
         dumpBtn.setTextSize(16);
@@ -1402,6 +1402,12 @@ public class ReelService extends AccessibilityService {
         for (int i = 0; i < s.length(); i += 3000)
             android.util.Log.i("ReelPilotDump", s.substring(i, Math.min(s.length(), i + 3000)));
         Journal.add("Экран записан (" + s.length() + " символов). Открой приложение → «Скопировать отчёт».");
+        if (dumpBtn != null) {
+            dumpBtn.setText("✅");
+            h.postDelayed(new Runnable() {
+                public void run() { if (dumpBtn != null) dumpBtn.setText("📷"); }
+            }, 1500);
+        }
         Toast.makeText(this, "Экран записан", Toast.LENGTH_SHORT).show();
     }
 
