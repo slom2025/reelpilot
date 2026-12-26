@@ -28,11 +28,15 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Главная часть: служба специальных возможностей.
@@ -75,6 +79,13 @@ public class ReelService extends AccessibilityService {
     String pendingKey = "";
     int pendingKeyTicks = 0;
     long noButtonsSince;
+    // Человеческий профиль просмотра текущего ролика
+    long earlySkipMs;        // > 0: скипнуть ролик рано (2.2-6.5 с), «не зацепило»
+    long rewatchExtraMs;     // > 0: пересмотреть чуть дольше одного круга
+    long actionMinWatchMs;   // не ставить лайк/репост/коммент раньше этого времени
+    int quickSkipStreak;     // короткая серия быстрых скипов (до 2 подряд)
+    long nextBreakAt;        // когда сделать короткую «паузу отвлёкся»
+    long breakUntil;         // до какого момента идёт пауза
     final List<int[]> startSigs = new ArrayList<int[]>();
     boolean diverged;
     int matchStreak;
@@ -232,6 +243,9 @@ public class ReelService extends AccessibilityService {
         shotFails = 0;
         shotsOk = Build.VERSION.SDK_INT >= 30;
         pausedAt = 0;
+        quickSkipStreak = 0;
+        breakUntil = 0;
+        nextBreakAt = now + randSec(1200, 2400); // короткая «пауза отвлёкся» раз в 20-40 мин
         resetReel();
         Journal.add("Старт" + (p.selfScroll() ? "" : " (листает сам Instagram, я только делаю действия)"));
         h.removeCallbacks(tick);
@@ -352,27 +366,79 @@ public class ReelService extends AccessibilityService {
         }
 
         long watched = now - reelStart;
-        updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60));
 
-        // 1) Конец ролика по полосе прогресса (проверяем до действий, чтобы не делать действия на уже закончившемся ролике)
-        if (p.selfScroll() && checkProgress(root)) {
-            Journal.add("Конец ролика (по полосе прогресса), " + watched / 1000 + " с");
-            next();
+        // Короткая «человеческая пауза» раз в 20-40 мин (20-55 с)
+        if (breakUntil > now) {
+            updateButton("■ Стоп (пауза " + ((breakUntil - now) / 1000) + "с)");
+            return;
+        }
+        if (breakUntil != 0) {
+            breakUntil = 0;
+            reelStart = now;
+            watched = 0;
+            Journal.add("Пауза закончена, продолжаю");
+        }
+        if (nextBreakAt > 0 && now >= nextBreakAt && watched < 3000) {
+            long dur = randSec(20, 55);
+            breakUntil = now + dur;
+            nextBreakAt = now + dur + randSec(1200, 2400);
+            Journal.add("Короткая пауза (отвлёкся на " + (dur / 1000) + " с)");
             return;
         }
 
-        // 2) Страховка: если знаем точную длительность ролика из scrubber и уже пересмотрели его (например, читали комменты)
-        if (p.selfScroll() && reelDurationMs >= 3000 && watched > reelDurationMs + 3000) {
+        updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60));
+
+        // 0) Ранний скип («не зацепило», ~35% роликов): листаем через 2.2-6.5 с без действий
+        if (p.selfScroll() && earlySkipMs > 0) {
+            if (watched >= earlySkipMs) {
+                Journal.add("Скип (не зацепило), " + (watched / 1000) + " с");
+                next();
+            }
+            return;
+        }
+
+        // 1) Конец ролика по полосе прогресса (с учётом возможного пересмотра rewatchExtraMs)
+        if (p.selfScroll() && checkProgress(root)) {
+            if (rewatchExtraMs > 0) {
+                // Остаёмся ещё на несколько секунд второго круга, чтобы выглядеть естественно
+                if (reelDurationMs >= 3000) {
+                    if (watched >= reelDurationMs + rewatchExtraMs) {
+                        Journal.add("Конец ролика (пересмотрел), " + watched / 1000 + " с");
+                        next();
+                        return;
+                    }
+                } else {
+                    rewatchExtraMs = 0;
+                    Journal.add("Конец ролика (по полосе прогресса), " + watched / 1000 + " с");
+                    next();
+                    return;
+                }
+            } else {
+                Journal.add("Конец ролика (по полосе прогресса), " + watched / 1000 + " с");
+                next();
+                return;
+            }
+        }
+
+        // 2) Страховка: если знаем точную длительность ролика из scrubber и уже пересмотрели его
+        if (p.selfScroll() && reelDurationMs >= 3000 && watched > reelDurationMs + rewatchExtraMs + 3000) {
             Journal.add("Конец ролика (по длительности " + (reelDurationMs / 1000) + " с), смотрел " + watched / 1000 + " с");
             next();
             return;
         }
 
-        // 3) Действия по случайному таймеру
-        if (watched > 3000 && now - lastActionEnd > 15000) {
+        // 3) Действия по случайному таймеру (не на 3-й секунде, а после естественного просмотра ролика)
+        long minWatchForAction = actionMinWatchMs;
+        if (reelDurationMs >= 5000) {
+            // Ближе ко второй половине ролика (45-70% длины), но не позже конца - 2.5 с
+            long half = (long) (reelDurationMs * 0.50f);
+            minWatchForAction = Math.max(4000L, Math.min(half, reelDurationMs - 2500L));
+        }
+        if (now - lastActionEnd > 15000) {
             for (int i = Prefs.ACTIONS.length - 1; i >= 0; i--) {
                 String a = Prefs.ACTIONS[i];
-                if (p.on(a) && now >= nextAt[i]) {
+                long needWatch = "dm_react".equals(a) ? 3000L : minWatchForAction;
+                if (watched > needWatch && p.on(a) && now >= nextAt[i]) {
                     nextAt[i] = now + randSec(p.min(a), p.max(a));
                     runAction(a);
                     return;
@@ -431,6 +497,28 @@ public class ReelService extends AccessibilityService {
         pendingKey = "";
         pendingKeyTicks = 0;
         noButtonsSince = 0;
+        // Выбираем человеческий профиль для нового ролика
+        int roll = rnd.nextInt(100);
+        if (quickSkipStreak > 0) {
+            // Продолжаем короткую серию быстрых скипов (максимум 2 подряд)
+            quickSkipStreak--;
+            earlySkipMs = 2000 + rnd.nextInt(3200);
+            rewatchExtraMs = 0;
+        } else if (roll < 35) {
+            // ~35%: ранний скип («не зацепило»), иногда 2 подряд
+            earlySkipMs = 2200 + rnd.nextInt(4300);
+            rewatchExtraMs = 0;
+            if (rnd.nextInt(100) < 20) quickSkipStreak = 1;
+        } else if (roll < 47) {
+            // ~12%: пересмотр чуть больше одного круга
+            earlySkipMs = 0;
+            rewatchExtraMs = 3500 + rnd.nextInt(6000);
+        } else {
+            // ~53%: обычный досмотр до конца
+            earlySkipMs = 0;
+            rewatchExtraMs = 0;
+        }
+        actionMinWatchMs = 5000 + rnd.nextInt(5500);
         startSigs.clear();
         diverged = false;
         matchStreak = 0;
@@ -484,17 +572,30 @@ public class ReelService extends AccessibilityService {
         return (min + rnd.nextInt(max - min + 1)) * 1000L;
     }
 
-    /** Свайп вверх к следующему рилсу. */
+    /** Свайп вверх к следующему рилсу: живая траектория под правый палец с разной скоростью и лёгкой дугой. */
     void next() {
         swiping = true;
         int[] wh = screen();
-        Path path = new Path();
-        path.moveTo(wh[0] * 0.5f, wh[1] * 0.72f);
-        path.lineTo(wh[0] * 0.5f, wh[1] * 0.25f);
-        gesture(path, 0, 320);
+        float x1 = wh[0] * (0.48f + rnd.nextFloat() * 0.20f);
+        float x2 = x1 + (rnd.nextFloat() - 0.5f) * wh[0] * 0.10f;
+        float y1 = wh[1] * (0.68f + rnd.nextFloat() * 0.12f);
+        float y2 = wh[1] * (0.18f + rnd.nextFloat() * 0.14f);
+        long dur = 210 + rnd.nextInt(180);
+        humanSwipe(x1, y1, x2, y2, dur);
         h.postDelayed(new Runnable() {
             public void run() { swiping = false; resetReel(); }
-        }, 1300);
+        }, 1100 + rnd.nextInt(450));
+    }
+
+    /** Свайп по плавной квадратичной дуге (вместо идеальной прямой линии). */
+    void humanSwipe(float x1, float y1, float x2, float y2, long dur) {
+        float bend = (rnd.nextBoolean() ? 1f : -1f) * (18f + rnd.nextFloat() * 40f);
+        float cx = (x1 + x2) * 0.5f + bend;
+        float cy = (y1 + y2) * 0.5f;
+        Path path = new Path();
+        path.moveTo(x1, y1);
+        path.quadTo(cx, cy, x2, y2);
+        gesture(path, 0, dur);
     }
 
     // ------------------------------------------------------------------ Полоса прогресса
@@ -686,15 +787,21 @@ public class ReelService extends AccessibilityService {
             }
         }
         int[] wh = screen();
-        float x = wh[0] * 0.45f, y = wh[1] * 0.42f;
-        Path p1 = new Path(); p1.moveTo(x, y);
-        Path p2 = new Path(); p2.moveTo(x, y);
+        float x1 = wh[0] * (0.34f + rnd.nextFloat() * 0.30f);
+        float y1 = wh[1] * (0.34f + rnd.nextFloat() * 0.20f);
+        float x2 = x1 + (rnd.nextFloat() - 0.5f) * 28f;
+        float y2 = y1 + (rnd.nextFloat() - 0.5f) * 28f;
+        long d1 = 30 + rnd.nextInt(35);
+        long gap = 90 + rnd.nextInt(80);
+        long d2 = 30 + rnd.nextInt(35);
+        Path p1 = new Path(); p1.moveTo(x1, y1);
+        Path p2 = new Path(); p2.moveTo(x2, y2);
         GestureDescription g = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(p1, 0, 40))
-                .addStroke(new GestureDescription.StrokeDescription(p2, 140, 40))
+                .addStroke(new GestureDescription.StrokeDescription(p1, 0, d1))
+                .addStroke(new GestureDescription.StrokeDescription(p2, d1 + gap, d2))
                 .build();
         dispatchGesture(g, null, null);
-        sleep(800);
+        sleep(700 + rnd.nextInt(350));
         reelLiked = true;
         rememberReel(likedReels, curReelKey);
         Journal.add("❤ Лайк");
@@ -1144,6 +1251,15 @@ public class ReelService extends AccessibilityService {
             Journal.add("Комменты: в этом ролике уже открывал, пропускаю");
             return;
         }
+        int cnt = readCommentCount();
+        if (!write && cnt >= 0 && cnt < 8) {
+            Journal.add("Комменты: мало (" + cnt + "), пропускаю");
+            // Попробуем на другом ролике через 40-90 с, а не через весь интервал
+            for (int i = 0; i < Prefs.ACTIONS.length; i++) {
+                if ("readc".equals(Prefs.ACTIONS[i])) nextAt[i] = SystemClock.elapsedRealtime() + randSec(40, 90);
+            }
+            return;
+        }
         AccessibilityNodeInfo b = findAll(new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String s = label(x);
@@ -1155,14 +1271,31 @@ public class ReelService extends AccessibilityService {
         });
         if (b == null) { Journal.add("Комменты: кнопка не найдена"); return; }
         click(b);
-        sleep(1400);
+        sleep(1300 + rnd.nextInt(400));
         if (reelButtonsVisible() && findInput() == null) { Journal.add("Комменты: окно не открылось"); return; }
 
-        // Листаем комментарии (2-3 живых свайпа)
-        int scrolls = 2 + rnd.nextInt(2);
-        for (int i = 0; i < scrolls && running; i++) {
-            scrollComments();
-            sleep(1100 + rnd.nextInt(1200));
+        // Сколько скроллов делать в зависимости от числа комментариев
+        int maxScrolls = (cnt >= 0 && cnt < 20) ? 2 : (2 + rnd.nextInt(3));
+        int doneScrolls = 0;
+        for (int i = 0; i < maxScrolls && running; i++) {
+            int[] before = captureBottomSig();
+            scrollComments(false);
+            sleep(700 + rnd.nextInt(350));
+            int[] after = captureBottomSig();
+            doneScrolls++;
+            if (before != null && after != null && dist(before, after) < 4.5f) {
+                Journal.add("Комменты: дошёл до конца списка (" + doneScrolls + " скролл.)");
+                sleep(400 + rnd.nextInt(500));
+                break;
+            }
+            // Неравномерная пауза: иногда быстро пролистал, иногда зачитался
+            long pause = (rnd.nextInt(100) < 35) ? (2200 + rnd.nextInt(1600)) : (850 + rnd.nextInt(950));
+            sleep(pause);
+            // Иногда (20%) чуть дёргаем вверх — будто перечитал комментарий
+            if (i == maxScrolls - 1 && doneScrolls >= 2 && rnd.nextInt(100) < 20 && running) {
+                scrollComments(true);
+                sleep(900 + rnd.nextInt(900));
+            }
         }
 
         if (write && running) {
@@ -1178,7 +1311,81 @@ public class ReelService extends AccessibilityService {
         }
         closeSheet();
         reelCommented = true;
-        Journal.add(write ? "💬 Комменты: открыл, полистал, написал" : "💬 Комменты: открыл и полистал");
+        Journal.add(write ? "💬 Комменты: открыл, полистал, написал" : "💬 Комменты: открыл и полистал (" + doneScrolls + ")");
+    }
+
+    /** Считываем счётчик комментариев текущего ролика (-1, если не нашли). */
+    int readCommentCount() {
+        final int[] wh = screen();
+        AccessibilityNodeInfo n = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                if (id == null || !id.endsWith("/comment_count") || !x.isVisibleToUser()) return false;
+                Rect r = new Rect();
+                x.getBoundsInScreen(r);
+                return r.left >= 0 && r.right <= wh[0] && r.top >= 0 && r.bottom <= wh[1];
+            }
+        });
+        if (n == null) return -1;
+        String s = n.getText() != null ? n.getText().toString() : label(n);
+        return parseCount(s);
+    }
+
+    static int parseCount(String raw) {
+        if (raw == null) return -1;
+        String s = raw.trim().toLowerCase().replace('\u00A0', ' ').replace(" ", "");
+        if (s.length() == 0) return -1;
+        int mult = 1;
+        if (s.contains("тыс") || s.contains("k")) mult = 1000;
+        else if (s.contains("млн") || s.contains("m")) mult = 1000000;
+        StringBuilder num = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= '0' && c <= '9') || c == '.' || c == ',') num.append(c == ',' ? '.' : c);
+            else if (num.length() > 0) break;
+        }
+        if (num.length() == 0) return -1;
+        try { return (int) (Double.parseDouble(num.toString()) * mult); } catch (Throwable ignored) { return -1; }
+    }
+
+    /** Синхронный мини-отпечаток нижней половины экрана (шторка комментариев), чтобы понять, упёрлись ли в дно. */
+    int[] captureBottomSig() {
+        if (!shotsOk || Build.VERSION.SDK_INT < 30) return null;
+        final int[][] out = new int[1][];
+        final CountDownLatch latch = new CountDownLatch(1);
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                public void onSuccess(ScreenshotResult res) {
+                    try {
+                        HardwareBuffer hb = res.getHardwareBuffer();
+                        Bitmap hw = Bitmap.wrapHardwareBuffer(hb, res.getColorSpace());
+                        Bitmap sw = hw.copy(Bitmap.Config.ARGB_8888, false);
+                        hw.recycle();
+                        hb.close();
+                        int w = sw.getWidth(), hh = sw.getHeight();
+                        Bitmap crop = Bitmap.createBitmap(sw, (int) (w * 0.08), (int) (hh * 0.48), (int) (w * 0.84), (int) (hh * 0.36));
+                        sw.recycle();
+                        Bitmap small = Bitmap.createScaledBitmap(crop, 12, 12, true);
+                        int[] px = new int[12 * 12];
+                        small.getPixels(px, 0, 12, 0, 0, 12, 12);
+                        int[] g = new int[px.length];
+                        for (int i = 0; i < px.length; i++) {
+                            int c = px[i];
+                            g[i] = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10;
+                        }
+                        if (small != crop) small.recycle();
+                        crop.recycle();
+                        out[0] = g;
+                    } catch (Throwable ignored) {
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+                public void onFailure(int code) { latch.countDown(); }
+            });
+            latch.await(1500, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) { }
+        return out[0];
     }
 
     void postComment(String text) {
@@ -1211,13 +1418,20 @@ public class ReelService extends AccessibilityService {
         Journal.add("Комментарий отправлен: «" + text + "»");
     }
 
-    void scrollComments() {
+    void scrollComments(boolean up) {
         // Только жестом: список комментариев не виден службе, а «прокрутить список» может задеть скрытую ленту
         int[] wh = screen();
-        Path path = new Path();
-        path.moveTo(wh[0] * 0.5f, wh[1] * 0.80f);
-        path.lineTo(wh[0] * 0.5f, wh[1] * 0.45f);
-        gesture(path, 0, 260);
+        float x1 = wh[0] * (0.45f + rnd.nextFloat() * 0.22f);
+        float x2 = x1 + (rnd.nextFloat() - 0.5f) * wh[0] * 0.08f;
+        float y1, y2;
+        if (up) {
+            y1 = wh[1] * (0.52f + rnd.nextFloat() * 0.08f);
+            y2 = wh[1] * (0.72f + rnd.nextFloat() * 0.08f);
+        } else {
+            y1 = wh[1] * (0.76f + rnd.nextFloat() * 0.08f);
+            y2 = wh[1] * (0.42f + rnd.nextFloat() * 0.12f);
+        }
+        humanSwipe(x1, y1, x2, y2, 220 + rnd.nextInt(150));
     }
 
     /** Окошки Instagram вроде «Вы сделали репост…»: жмём «Закрыть» (никогда не «Отменить»). */
@@ -1434,6 +1648,14 @@ public class ReelService extends AccessibilityService {
         String s = b.toString();
         if (s.length() > 60000) s = s.substring(0, 60000);
         Journal.lastDump = s;
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir != null) {
+                FileOutputStream fos = new FileOutputStream(new File(dir, "last_dump.txt"));
+                fos.write(("=== Журнал ===\n" + Journal.tail(120) + "\n=== Экран ===\n" + s).getBytes("UTF-8"));
+                fos.close();
+            }
+        } catch (Throwable ignored) { }
         for (int i = 0; i < s.length(); i += 3000)
             android.util.Log.i("ReelPilotDump", s.substring(i, Math.min(s.length(), i + 3000)));
         Journal.add("Экран записан (" + s.length() + " символов). Открой приложение → «Скопировать отчёт».");
