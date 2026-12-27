@@ -24,11 +24,11 @@ public class MainActivity extends Activity {
 
     Prefs p;
     LinearLayout box;
-    TextView status, log;
+    TextView status, log, recStatus;
     CheckBox[] actOn = new CheckBox[Prefs.ACTIONS.length];
     EditText[] actMin = new EditText[Prefs.ACTIONS.length];
     EditText[] actMax = new EditText[Prefs.ACTIONS.length];
-    CheckBox self;
+    CheckBox self, recProfile;
     EditText fbMin, fbMax, maxWatch, comments, friends;
 
     @Override
@@ -124,6 +124,13 @@ public class MainActivity extends Activity {
         maxWatch = num(p.maxWatch(), r2);
         r2.addView(small(" сек"));
 
+        header("Обучение под тебя");
+        recProfile = new CheckBox(this);
+        recProfile.setText("Запись моего профиля (пассивно пишет твои просмотры в profile_log.csv, пока Пилот на Стопе)");
+        recProfile.setChecked(p.recordProfile());
+        box.addView(recProfile);
+        recStatus = text("");
+
         button("Сохранить", new View.OnClickListener() {
             public void onClick(View v) {
                 save();
@@ -162,6 +169,7 @@ public class MainActivity extends Activity {
         boolean on = ReelService.instance != null;
         status.setText(on ? "✅ Служба включена" : "❌ Служба выключена — нажми кнопку 1");
         status.setTextColor(on ? 0xFF1B7F3B : 0xFFB00020);
+        recStatus.setText("Записано событий в профиль: " + ReelService.countProfileLines(this));
         log.setText(Journal.tail(40));
     }
 
@@ -177,6 +185,8 @@ public class MainActivity extends Activity {
         p.setWatch(self.isChecked(), val(fbMin), val(fbMax), val(maxWatch));
         p.setComments(comments.getText().toString());
         p.setFriends(friends.getText().toString());
+        p.setRecordProfile(recProfile.isChecked());
+        if (ReelService.instance != null) ReelService.instance.refreshRecorder();
     }
 
     // ---- маленькие помощники для разметки

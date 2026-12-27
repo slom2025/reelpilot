@@ -28,8 +28,14 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -138,6 +144,7 @@ public class ReelService extends AccessibilityService {
         instance = this;
         p = new Prefs(this);
         showButton();
+        refreshRecorder();
         Journal.add("Служба включена. Открой Reels и нажми ▶ на плавающей кнопке.");
     }
 
@@ -150,6 +157,7 @@ public class ReelService extends AccessibilityService {
     @Override
     public void onDestroy() {
         running = false;
+        flushRecReel();
         h.removeCallbacksAndMessages(null);
         try { if (overlay != null) wm.removeView(overlay); } catch (Throwable ignored) { }
         instance = null;
@@ -236,6 +244,8 @@ public class ReelService extends AccessibilityService {
 
     void start() {
         p = new Prefs(this);
+        flushRecReel();
+        h.removeCallbacks(recTick);
         running = true;
         long now = SystemClock.elapsedRealtime();
         for (int i = 0; i < Prefs.ACTIONS.length; i++) nextAt[i] = now + randSec(p.min(Prefs.ACTIONS[i]), p.max(Prefs.ACTIONS[i]));
@@ -255,8 +265,247 @@ public class ReelService extends AccessibilityService {
     void stop(String why) {
         running = false;
         h.removeCallbacks(tick);
-        updateButton("▶ Старт");
         Journal.add(why);
+        refreshRecorder();
+    }
+
+    // ------------------------------------------------------------------ Пассивная запись профиля пользователя
+
+    static final SimpleDateFormat CSV_TS = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
+    String recAuthor = "";
+    String recPendingAuthor = "";
+    int recPendingTicks = 0;
+    long recReelStart = 0;
+    long recDurationMs = -1;
+    int recCommentsCnt = -1;
+    boolean recLiked = false;
+    boolean recReposted = false;
+    long recCommentStart = 0;
+    long recCommentTotalMs = 0;
+    String recOtherTab = "";
+    long recOtherStart = 0;
+    long recSessionStart = 0;
+    long recLastIgSeen = 0;
+
+    void refreshRecorder() {
+        p = new Prefs(this);
+        h.removeCallbacks(recTick);
+        if (running) return;
+        if (p.recordProfile()) {
+            updateButton("▶ Старт 🔴");
+            h.postDelayed(recTick, 1000);
+        } else {
+            flushRecReel();
+            updateButton("▶ Старт");
+        }
+    }
+
+    final Runnable recTick = new Runnable() {
+        public void run() {
+            if (running || !p.recordProfile()) return;
+            long delay = 1000;
+            try { delay = recordStep(); } catch (Throwable ignored) { }
+            h.postDelayed(this, delay);
+        }
+    };
+
+    long recordStep() {
+        long now = SystemClock.elapsedRealtime();
+        AccessibilityNodeInfo root = igRoot();
+        if (root == null) {
+            flushRecReel();
+            flushRecOtherTab(now);
+            if (recSessionStart > 0 && now - recLastIgSeen > 30000) {
+                appendProfileCsv("session_end", "", now - recSessionStart, -1, -1, false, false, 0);
+                recSessionStart = 0;
+            }
+            return 3000; // Instagram не на экране — проверяем реже, бережём батарею
+        }
+        if (recSessionStart == 0) {
+            recSessionStart = now;
+            appendProfileCsv("session_start", "", 0, -1, -1, false, false, 0);
+        }
+        recLastIgSeen = now;
+
+        boolean pager = find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/clips_viewer_view_pager") && x.isVisibleToUser();
+            }
+        }) != null;
+        boolean buttons = reelButtonsVisible(root);
+        boolean clipsSelected = isTabSelected(root, "/clips_tab");
+
+        if (pager && buttons) {
+            flushRecOtherTab(now);
+            // Если только что закрыли шторку комментариев этого ролика — прибавим время в комментариях
+            if (recCommentStart > 0) {
+                recCommentTotalMs += (now - recCommentStart);
+                recCommentStart = 0;
+            }
+            String author = detectReelKey(root);
+            if (author.length() > 0) {
+                if (recAuthor.length() == 0) {
+                    startRecReel(author, now);
+                } else if (!recAuthor.equals(author)) {
+                    if (author.equals(recPendingAuthor)) {
+                        if (++recPendingTicks >= 2) {
+                            flushRecReel();
+                            startRecReel(author, now);
+                        }
+                    } else {
+                        recPendingAuthor = author;
+                        recPendingTicks = 1;
+                    }
+                } else {
+                    recPendingAuthor = "";
+                    recPendingTicks = 0;
+                }
+            }
+            if (recAuthor.length() > 0) {
+                // Обновляем длительность, число комментов, лайк, репост
+                if (recDurationMs < 0) recDurationMs = readScrubberDuration(root);
+                if (recCommentsCnt < 0) recCommentsCnt = readCommentCount();
+                if (!recLiked && isLikeSelected(root)) recLiked = true;
+                if (!recReposted && isRepostSelected(root)) recReposted = true;
+            }
+            return 1000;
+        }
+
+        // Если мы в шторке комментариев поверх Reels (clips_tab выбран, кнопок ролика нет)
+        if (clipsSelected && !buttons && recAuthor.length() > 0) {
+            if (recCommentStart == 0) recCommentStart = now;
+            return 1000;
+        }
+
+        // Другой раздел Instagram (Директ, лента, поиск, профиль)
+        flushRecReel();
+        String tab = isTabSelected(root, "/direct_tab") ? "tab_direct"
+                : (isTabSelected(root, "/feed_tab") ? "tab_feed" : "tab_other");
+        if (!tab.equals(recOtherTab)) {
+            flushRecOtherTab(now);
+            recOtherTab = tab;
+            recOtherStart = now;
+        }
+        return 1000;
+    }
+
+    void startRecReel(String author, long now) {
+        recAuthor = author;
+        recPendingAuthor = "";
+        recPendingTicks = 0;
+        recReelStart = now;
+        recDurationMs = -1;
+        recCommentsCnt = -1;
+        recLiked = false;
+        recReposted = false;
+        recCommentStart = 0;
+        recCommentTotalMs = 0;
+    }
+
+    void flushRecReel() {
+        if (recAuthor.length() == 0 || recReelStart == 0) return;
+        long now = SystemClock.elapsedRealtime();
+        if (recCommentStart > 0) {
+            recCommentTotalMs += (now - recCommentStart);
+            recCommentStart = 0;
+        }
+        long watchMs = now - recReelStart;
+        if (watchMs >= 800) {
+            appendProfileCsv("reel", recAuthor, watchMs, recDurationMs, recCommentsCnt, recLiked, recReposted, recCommentTotalMs);
+        }
+        recAuthor = "";
+        recReelStart = 0;
+    }
+
+    void flushRecOtherTab(long now) {
+        if (recOtherTab.length() > 0 && recOtherStart > 0) {
+            long dur = now - recOtherStart;
+            if (dur >= 2000) appendProfileCsv(recOtherTab, "", dur, -1, -1, false, false, 0);
+        }
+        recOtherTab = "";
+        recOtherStart = 0;
+    }
+
+    static boolean isTabSelected(AccessibilityNodeInfo root, final String suffix) {
+        return find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith(suffix) && x.isSelected();
+            }
+        }) != null;
+    }
+
+    long readScrubberDuration(AccessibilityNodeInfo root) {
+        final int[] wh = screen();
+        AccessibilityNodeInfo n = find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                if (id == null || !id.endsWith("/scrubber") || !x.isVisibleToUser()) return false;
+                AccessibilityNodeInfo.RangeInfo r = x.getRangeInfo();
+                if (r == null || r.getMax() < 3000f) return false;
+                Rect b = new Rect();
+                x.getBoundsInScreen(b);
+                return b.left >= 0 && b.right <= wh[0] && b.top >= 0 && b.bottom <= wh[1];
+            }
+        });
+        return n != null && n.getRangeInfo() != null ? (long) n.getRangeInfo().getMax() : -1;
+    }
+
+    static boolean isLikeSelected(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo b = find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/like_button") && x.isVisibleToUser();
+            }
+        });
+        if (b == null) return false;
+        String lb = label(b);
+        return b.isSelected() || lb.contains("не нравится") || lb.contains("unlike") || lb.contains("убрать отметку");
+    }
+
+    static boolean isRepostSelected(AccessibilityNodeInfo root) {
+        return find(root, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                if (id != null && id.contains("count")) return false;
+                String s = label(x);
+                return x.isVisibleToUser() && x.isSelected() && (s.equals("репост") || s.equals("repost"));
+            }
+        }) != null;
+    }
+
+    void appendProfileCsv(String event, String author, long watchMs, long durMs, int commCnt, boolean liked, boolean reposted, long commTimeMs) {
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            File f = new File(dir, "profile_log.csv");
+            boolean needHeader = !f.exists() || f.length() == 0;
+            FileOutputStream fos = new FileOutputStream(f, true);
+            if (needHeader) {
+                fos.write("ts,event,author,watch_ms,duration_ms,comments_cnt,liked,reposted,comment_time_ms\n".getBytes("UTF-8"));
+            }
+            String safeAuthor = author == null ? "" : author.replace(",", "_").replace("\n", " ").trim();
+            String line = CSV_TS.format(new Date()) + "," + event + "," + safeAuthor + ","
+                    + watchMs + "," + durMs + "," + commCnt + ","
+                    + (liked ? 1 : 0) + "," + (reposted ? 1 : 0) + "," + commTimeMs + "\n";
+            fos.write(line.getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable ignored) { }
+    }
+
+    static int countProfileLines(android.content.Context c) {
+        try {
+            File dir = c.getExternalFilesDir(null);
+            if (dir == null) return 0;
+            File f = new File(dir, "profile_log.csv");
+            if (!f.exists()) return 0;
+            BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            int n = 0;
+            while (br.readLine() != null) n++;
+            br.close();
+            return Math.max(0, n - 1);
+        } catch (Throwable ignored) { return 0; }
     }
 
     // ------------------------------------------------------------------ Главный цикл
