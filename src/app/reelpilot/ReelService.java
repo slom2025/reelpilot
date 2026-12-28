@@ -85,11 +85,13 @@ public class ReelService extends AccessibilityService {
     String pendingKey = "";
     int pendingKeyTicks = 0;
     long noButtonsSince;
-    // Человеческий профиль просмотра текущего ролика
-    long earlySkipMs;        // > 0: скипнуть ролик рано (2.2-6.5 с), «не зацепило»
-    long rewatchExtraMs;     // > 0: пересмотреть чуть дольше одного круга
+    // Человеческий профиль просмотра текущего ролика (по реальной статистике пользователя: 272 рилса)
+    long earlySkipMs;        // > 0: ранний скип (2.0-6.8 с, ~34%), «не зацепило»
+    float midSkipRatio;      // > 0: бросить на середине (35-78% длины, ~30%)
+    long midSkipFallbackMs;  // фолбэк для midSkip, если нет полосы прогресса (8-15 с)
+    long rewatchExtraMs;     // > 0: пересмотр на второй круг (4-15 с, ~17%)
     long actionMinWatchMs;   // не ставить лайк/репост/коммент раньше этого времени
-    int quickSkipStreak;     // короткая серия быстрых скипов (до 2 подряд)
+    int quickSkipStreak;     // короткая серия быстрых скипов (до 3-4 подряд)
     long nextBreakAt;        // когда сделать короткую «паузу отвлёкся»
     long breakUntil;         // до какого момента идёт пауза
     final List<int[]> startSigs = new ArrayList<int[]>();
@@ -637,13 +639,25 @@ public class ReelService extends AccessibilityService {
 
         updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60));
 
-        // 0) Ранний скип («не зацепило», ~35% роликов): листаем через 2.2-6.5 с без действий
+        // 0) Ранний скип («не зацепило», ~34% роликов): листаем через 2.0-6.8 с без действий
         if (p.selfScroll() && earlySkipMs > 0) {
             if (watched >= earlySkipMs) {
                 Journal.add("Скип (не зацепило), " + (watched / 1000) + " с");
                 next();
             }
             return;
+        }
+
+        // 0.5) Бросить на середине (~30% роликов: 35-78% длины или 8-15 с без полосы прогресса)
+        if (p.selfScroll() && midSkipRatio > 0f) {
+            long targetMid = (reelDurationMs >= 6000)
+                    ? Math.max(6000L, (long) (reelDurationMs * midSkipRatio))
+                    : midSkipFallbackMs;
+            if (watched >= targetMid) {
+                Journal.add("Ушёл с середины ролика, " + (watched / 1000) + " с");
+                next();
+                return;
+            }
         }
 
         // 1) Конец ролика по полосе прогресса (с учётом возможного пересмотра rewatchExtraMs)
@@ -746,26 +760,38 @@ public class ReelService extends AccessibilityService {
         pendingKey = "";
         pendingKeyTicks = 0;
         noButtonsSince = 0;
-        // Выбираем человеческий профиль для нового ролика
+        // Выбираем профиль для нового ролика по реальной статистике пользователя (272 рилса):
+        // 34% ранний скип (серии до 3-4), 30% уход на середине (35-78%), 19% досмотр, 17% пересмотр
         int roll = rnd.nextInt(100);
+        midSkipRatio = 0f;
+        midSkipFallbackMs = 0;
         if (quickSkipStreak > 0) {
-            // Продолжаем короткую серию быстрых скипов (максимум 2 подряд)
+            // Продолжаем короткую серию быстрых скипов (до 3-4 подряд, как в реальном профиле)
             quickSkipStreak--;
-            earlySkipMs = 2000 + rnd.nextInt(3200);
+            earlySkipMs = 2000 + rnd.nextInt(3800);
             rewatchExtraMs = 0;
-        } else if (roll < 35) {
-            // ~35%: ранний скип («не зацепило»), иногда 2 подряд
-            earlySkipMs = 2200 + rnd.nextInt(4300);
+        } else if (roll < 34) {
+            // ~34%: ранний скип (2.0-6.8 с), иногда серия из 2-4 быстрых скипов
+            earlySkipMs = 2000 + rnd.nextInt(4800);
             rewatchExtraMs = 0;
-            if (rnd.nextInt(100) < 20) quickSkipStreak = 1;
-        } else if (roll < 47) {
-            // ~12%: пересмотр чуть больше одного круга
+            int sr = rnd.nextInt(100);
+            if (sr < 18) quickSkipStreak = 1;
+            else if (sr < 26) quickSkipStreak = 2;
+            else if (sr < 30) quickSkipStreak = 3;
+        } else if (roll < 64) {
+            // ~30%: бросить на середине (35-78% длины ролика, или 8-15 с без полосы прогресса)
             earlySkipMs = 0;
-            rewatchExtraMs = 3500 + rnd.nextInt(6000);
+            midSkipRatio = 0.35f + rnd.nextFloat() * 0.43f;
+            midSkipFallbackMs = 8000 + rnd.nextInt(7000);
+            rewatchExtraMs = 0;
+        } else if (roll < 83) {
+            // ~19%: полный досмотр до конца
+            earlySkipMs = 0;
+            rewatchExtraMs = 0;
         } else {
-            // ~53%: обычный досмотр до конца
+            // ~17%: пересмотр (залип на второй круг, +4..15 с)
             earlySkipMs = 0;
-            rewatchExtraMs = 0;
+            rewatchExtraMs = 4000 + rnd.nextInt(11000);
         }
         actionMinWatchMs = 5000 + rnd.nextInt(5500);
         startSigs.clear();

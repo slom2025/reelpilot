@@ -103,6 +103,6 @@ public class Prefs {
     }
 
     /** Пассивная запись поведения пользователя в profile_log.csv, когда Пилот на Стопе. */
-    public boolean recordProfile() { return sp.getBoolean("record_profile", true); }
+    public boolean recordProfile() { return sp.getBoolean("record_profile", false); }
     public void setRecordProfile(boolean on) { sp.edit().putBoolean("record_profile", on).apply(); }
 }
