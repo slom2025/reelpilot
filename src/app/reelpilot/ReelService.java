@@ -85,7 +85,13 @@ public class ReelService extends AccessibilityService {
     String pendingKey = "";
     int pendingKeyTicks = 0;
     long noButtonsSince;
-    // Человеческий профиль просмотра текущего ролика (по реальной статистике пользователя: 272 рилса)
+    // Настроение текущей сессии (меняется на старте и каждые 15-30 мин, чтобы сессии не были под копирку)
+    int moodSkipPct = 34;    // порог раннего скипа (0..moodSkipPct)
+    int moodMidPct = 64;     // порог ухода с середины (moodSkipPct..moodMidPct)
+    int moodFullPct = 83;    // порог полного досмотра (moodMidPct..moodFullPct), остальное — пересмотр
+    long nextMoodAt = 0;
+
+    // Человеческий профиль просмотра текущего ролика (база по статистике 384 рилсов + настроение сессии)
     long earlySkipMs;        // > 0: ранний скип (2.0-6.8 с, ~34%), «не зацепило»
     float midSkipRatio;      // > 0: бросить на середине (35-78% длины, ~30%)
     long midSkipFallbackMs;  // фолбэк для midSkip, если нет полосы прогресса (8-15 с)
@@ -258,6 +264,7 @@ public class ReelService extends AccessibilityService {
         quickSkipStreak = 0;
         breakUntil = 0;
         nextBreakAt = now + randSec(1200, 2400); // короткая «пауза отвлёкся» раз в 20-40 мин
+        pickSessionMood(now);
         resetReel();
         Journal.add("Старт" + (p.selfScroll() ? "" : " (листает сам Instagram, я только делаю действия)"));
         h.removeCallbacks(tick);
@@ -636,6 +643,9 @@ public class ReelService extends AccessibilityService {
             Journal.add("Короткая пауза (отвлёкся на " + (dur / 1000) + " с)");
             return;
         }
+        if (nextMoodAt > 0 && now >= nextMoodAt && watched < 2500) {
+            pickSessionMood(now);
+        }
 
         updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60));
 
@@ -747,6 +757,39 @@ public class ReelService extends AccessibilityService {
         } }).start();
     }
 
+    /** Случайное «настроение» сессии + дрейф весов ±7%, чтобы каждая сессия была уникальной. */
+    void pickSessionMood(long now) {
+        int m = rnd.nextInt(100);
+        int skip, mid, full;
+        String name;
+        if (m < 30) {
+            // Быстрый скролл / ищу что посмотреть
+            skip = 46 + rnd.nextInt(11); // 46..56%
+            mid = 24 + rnd.nextInt(9);   // 24..32%
+            full = 10 + rnd.nextInt(7);  // 10..16%
+            name = "быстрый скролл";
+        } else if (m < 75) {
+            // Обычный режим (около реальной статистики пользователя с дрейфом)
+            skip = 28 + rnd.nextInt(13); // 28..40%
+            mid = 23 + rnd.nextInt(11);  // 23..33%
+            full = 16 + rnd.nextInt(9);  // 16..24%
+            name = "обычный";
+        } else {
+            // Залип в ленту: меньше скипов, больше досмотров и пересмотров
+            skip = 14 + rnd.nextInt(11); // 14..24%
+            mid = 22 + rnd.nextInt(10);  // 22..31%
+            full = 24 + rnd.nextInt(10); // 24..33%
+            name = "залип в ленту";
+        }
+        moodSkipPct = skip;
+        moodMidPct = Math.min(92, skip + mid);
+        moodFullPct = Math.min(96, moodMidPct + full);
+        nextMoodAt = now + randSec(900, 1800); // смена настроения каждые 15-30 мин
+        Journal.add("Настроение сессии: " + name + " (скип " + moodSkipPct + "%, середина "
+                + (moodMidPct - moodSkipPct) + "%, досмотр " + (moodFullPct - moodMidPct)
+                + "%, пересмотр " + (100 - moodFullPct) + "%)");
+    }
+
     void resetReel() {
         reelNo++;
         reelStart = SystemClock.elapsedRealtime();
@@ -760,36 +803,35 @@ public class ReelService extends AccessibilityService {
         pendingKey = "";
         pendingKeyTicks = 0;
         noButtonsSince = 0;
-        // Выбираем профиль для нового ролика по реальной статистике пользователя (272 рилса):
-        // 34% ранний скип (серии до 3-4), 30% уход на середине (35-78%), 19% досмотр, 17% пересмотр
+        // Выбираем профиль для нового ролика с учётом текущего настроения сессии
         int roll = rnd.nextInt(100);
         midSkipRatio = 0f;
         midSkipFallbackMs = 0;
         if (quickSkipStreak > 0) {
-            // Продолжаем короткую серию быстрых скипов (до 3-4 подряд, как в реальном профиле)
+            // Продолжаем короткую серию быстрых скипов (до 3-4 подряд)
             quickSkipStreak--;
             earlySkipMs = 2000 + rnd.nextInt(3800);
             rewatchExtraMs = 0;
-        } else if (roll < 34) {
-            // ~34%: ранний скип (2.0-6.8 с), иногда серия из 2-4 быстрых скипов
+        } else if (roll < moodSkipPct) {
+            // Ранний скип (2.0-6.8 с), иногда серия из 2-4 быстрых скипов
             earlySkipMs = 2000 + rnd.nextInt(4800);
             rewatchExtraMs = 0;
             int sr = rnd.nextInt(100);
             if (sr < 18) quickSkipStreak = 1;
             else if (sr < 26) quickSkipStreak = 2;
             else if (sr < 30) quickSkipStreak = 3;
-        } else if (roll < 64) {
-            // ~30%: бросить на середине (35-78% длины ролика, или 8-15 с без полосы прогресса)
+        } else if (roll < moodMidPct) {
+            // Бросить на середине (35-78% длины ролика, или 8-15 с без полосы прогресса)
             earlySkipMs = 0;
             midSkipRatio = 0.35f + rnd.nextFloat() * 0.43f;
             midSkipFallbackMs = 8000 + rnd.nextInt(7000);
             rewatchExtraMs = 0;
-        } else if (roll < 83) {
-            // ~19%: полный досмотр до конца
+        } else if (roll < moodFullPct) {
+            // Полный досмотр до конца
             earlySkipMs = 0;
             rewatchExtraMs = 0;
         } else {
-            // ~17%: пересмотр (залип на второй круг, +4..15 с)
+            // Пересмотр (залип на второй круг, +4..15 с)
             earlySkipMs = 0;
             rewatchExtraMs = 4000 + rnd.nextInt(11000);
         }
@@ -847,15 +889,15 @@ public class ReelService extends AccessibilityService {
         return (min + rnd.nextInt(max - min + 1)) * 1000L;
     }
 
-    /** Свайп вверх к следующему рилсу: живая траектория под правый палец с разной скоростью и лёгкой дугой. */
+    /** Свайп вверх к следующему рилсу: живая траектория под правый палец с разной скоростью и мягкой дугой. */
     void next() {
         swiping = true;
         int[] wh = screen();
-        float x1 = wh[0] * (0.48f + rnd.nextFloat() * 0.20f);
-        float x2 = x1 + (rnd.nextFloat() - 0.5f) * wh[0] * 0.10f;
-        float y1 = wh[1] * (0.68f + rnd.nextFloat() * 0.12f);
-        float y2 = wh[1] * (0.18f + rnd.nextFloat() * 0.14f);
-        long dur = 210 + rnd.nextInt(180);
+        float x1 = wh[0] * (0.48f + rnd.nextFloat() * 0.18f);
+        float x2 = x1 + (rnd.nextFloat() - 0.5f) * wh[0] * 0.08f;
+        float y1 = wh[1] * (0.72f + rnd.nextFloat() * 0.10f);
+        float y2 = wh[1] * (0.16f + rnd.nextFloat() * 0.12f);
+        long dur = 240 + rnd.nextInt(140);
         humanSwipe(x1, y1, x2, y2, dur);
         h.postDelayed(new Runnable() {
             public void run() { swiping = false; resetReel(); }
@@ -864,7 +906,7 @@ public class ReelService extends AccessibilityService {
 
     /** Свайп по плавной квадратичной дуге (вместо идеальной прямой линии). */
     void humanSwipe(float x1, float y1, float x2, float y2, long dur) {
-        float bend = (rnd.nextBoolean() ? 1f : -1f) * (18f + rnd.nextFloat() * 40f);
+        float bend = (rnd.nextBoolean() ? 1f : -1f) * (12f + rnd.nextFloat() * 24f);
         float cx = (x1 + x2) * 0.5f + bend;
         float cy = (y1 + y2) * 0.5f;
         Path path = new Path();
