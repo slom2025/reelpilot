@@ -90,6 +90,8 @@ public class ReelService extends AccessibilityService {
     int moodMidPct = 64;     // порог ухода с середины (moodSkipPct..moodMidPct)
     int moodFullPct = 83;    // порог полного досмотра (moodMidPct..moodFullPct), остальное — пересмотр
     long nextMoodAt = 0;
+    boolean rightHand = true; // активная рука: 75% правая, 25% левая (переключается раз в 10-20 мин)
+    long nextHandAt = 0;
 
     // Человеческий профиль просмотра текущего ролика (база по статистике 384 рилсов + настроение сессии)
     long earlySkipMs;        // > 0: ранний скип (2.0-6.8 с, ~34%), «не зацепило»
@@ -265,6 +267,7 @@ public class ReelService extends AccessibilityService {
         breakUntil = 0;
         nextBreakAt = now + randSec(1200, 2400); // короткая «пауза отвлёкся» раз в 20-40 мин
         pickSessionMood(now);
+        pickHand(now);
         resetReel();
         Journal.add("Старт" + (p.selfScroll() ? "" : " (листает сам Instagram, я только делаю действия)"));
         h.removeCallbacks(tick);
@@ -646,6 +649,9 @@ public class ReelService extends AccessibilityService {
         if (nextMoodAt > 0 && now >= nextMoodAt && watched < 2500) {
             pickSessionMood(now);
         }
+        if (nextHandAt > 0 && now >= nextHandAt && watched < 2500) {
+            pickHand(now);
+        }
 
         updateButton("■ Стоп  " + (watched / 60000) + ":" + String.format("%02d", (watched / 1000) % 60));
 
@@ -790,6 +796,12 @@ public class ReelService extends AccessibilityService {
                 + "%, пересмотр " + (100 - moodFullPct) + "%)");
     }
 
+    /** Выбор активной руки: ~75% правая, ~25% левая, смена раз в 10-20 мин. */
+    void pickHand(long now) {
+        rightHand = rnd.nextInt(100) < 75;
+        nextHandAt = now + randSec(600, 1200);
+    }
+
     void resetReel() {
         reelNo++;
         reelStart = SystemClock.elapsedRealtime();
@@ -889,12 +901,16 @@ public class ReelService extends AccessibilityService {
         return (min + rnd.nextInt(max - min + 1)) * 1000L;
     }
 
-    /** Свайп вверх к следующему рилсу: живая траектория под правый палец с разной скоростью и мягкой дугой. */
+    /** Свайп вверх к следующему рилсу: анатомическая траектория под правый или левый большой палец. */
     void next() {
         swiping = true;
         int[] wh = screen();
-        float x1 = wh[0] * (0.48f + rnd.nextFloat() * 0.18f);
-        float x2 = x1 + (rnd.nextFloat() - 0.5f) * wh[0] * 0.08f;
+        float x1 = rightHand
+                ? wh[0] * (0.52f + rnd.nextFloat() * 0.20f)  // правая рука: 52..72%
+                : wh[0] * (0.28f + rnd.nextFloat() * 0.20f); // левая рука: 28..48%
+        // Большой палец при движении вверх чуть уходит к центру экрана
+        float drift = (rightHand ? -1f : 1f) * wh[0] * (0.01f + rnd.nextFloat() * 0.05f);
+        float x2 = x1 + drift;
         float y1 = wh[1] * (0.72f + rnd.nextFloat() * 0.10f);
         float y2 = wh[1] * (0.16f + rnd.nextFloat() * 0.12f);
         long dur = 240 + rnd.nextInt(140);
@@ -904,9 +920,9 @@ public class ReelService extends AccessibilityService {
         }, 1100 + rnd.nextInt(450));
     }
 
-    /** Свайп по плавной квадратичной дуге (вместо идеальной прямой линии). */
+    /** Свайп по плавной квадратичной дуге, выпуклой в сторону активной руки. */
     void humanSwipe(float x1, float y1, float x2, float y2, long dur) {
-        float bend = (rnd.nextBoolean() ? 1f : -1f) * (12f + rnd.nextFloat() * 24f);
+        float bend = (rightHand ? 1f : -1f) * (15f + rnd.nextFloat() * 24f);
         float cx = (x1 + x2) * 0.5f + bend;
         float cy = (y1 + y2) * 0.5f;
         Path path = new Path();
@@ -1104,7 +1120,9 @@ public class ReelService extends AccessibilityService {
             }
         }
         int[] wh = screen();
-        float x1 = wh[0] * (0.34f + rnd.nextFloat() * 0.30f);
+        float x1 = rightHand
+                ? wh[0] * (0.40f + rnd.nextFloat() * 0.26f)
+                : wh[0] * (0.34f + rnd.nextFloat() * 0.26f);
         float y1 = wh[1] * (0.34f + rnd.nextFloat() * 0.20f);
         float x2 = x1 + (rnd.nextFloat() - 0.5f) * 28f;
         float y2 = y1 + (rnd.nextFloat() - 0.5f) * 28f;
@@ -1738,8 +1756,10 @@ public class ReelService extends AccessibilityService {
     void scrollComments(boolean up) {
         // Только жестом: список комментариев не виден службе, а «прокрутить список» может задеть скрытую ленту
         int[] wh = screen();
-        float x1 = wh[0] * (0.45f + rnd.nextFloat() * 0.22f);
-        float x2 = x1 + (rnd.nextFloat() - 0.5f) * wh[0] * 0.08f;
+        float x1 = rightHand
+                ? wh[0] * (0.50f + rnd.nextFloat() * 0.20f)
+                : wh[0] * (0.30f + rnd.nextFloat() * 0.20f);
+        float x2 = x1 + (rightHand ? -1f : 1f) * wh[0] * (0.01f + rnd.nextFloat() * 0.04f);
         float y1, y2;
         if (up) {
             y1 = wh[1] * (0.52f + rnd.nextFloat() * 0.08f);
