@@ -100,6 +100,7 @@ public class ReelService extends AccessibilityService {
     long rewatchExtraMs;     // > 0: пересмотр на второй круг (4-15 с, ~17%)
     long actionMinWatchMs;   // не ставить лайк/репост/коммент раньше этого времени
     int quickSkipStreak;     // короткая серия быстрых скипов (до 3-4 подряд)
+    int noButtonsSwipes;     // сколько раз подряд свайпнули «карточку без кнопок» (страховка от залипания)
     long nextBreakAt;        // когда сделать короткую «паузу отвлёкся»
     long breakUntil;         // до какого момента идёт пауза
     final List<int[]> startSigs = new ArrayList<int[]>();
@@ -567,6 +568,11 @@ public class ReelService extends AccessibilityService {
 
         if (closePopup(root)) return;
 
+        if (bottomSheetOpen(root)) {
+            if (now - lastEnsure >= 5000) triggerEnsureReels();
+            return;
+        }
+
         boolean pager = find(root, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
@@ -586,13 +592,21 @@ public class ReelService extends AccessibilityService {
         }
         if (!buttons) {
             if (noButtonsSince == 0) noButtonsSince = now;
-            // Если открыта шторка «Поделиться» поверх Reels — закрываем её
-            if (shareSheetOpen()) {
-                if (now - lastEnsure >= 8000) triggerEnsureReels();
+            // Если открыта шторка комментариев / «Поделиться» / любая нижняя шторка — закрываем её, а НЕ листаем вверх!
+            if (bottomSheetOpen(root) || shareSheetOpen()) {
+                if (now - lastEnsure >= 5000) triggerEnsureReels();
                 return;
             }
-            // Внутри ленты Reels бывают карточки без кнопок («Рекомендации для вас» и т.п.) — просто листаем их!
+            // Внутри ленты Reels бывают карточки без кнопок («Рекомендации для вас» и т.п.) — листаем их,
+            // но если 3 свайпа подряд не вернули кнопки — значит поверх всё-таки шторка, закрываем её!
             if (now - noButtonsSince > 2500) {
+                if (++noButtonsSwipes >= 3) {
+                    Journal.add("Кнопки не вернулись после 3 свайпов — закрываю шторку");
+                    noButtonsSwipes = 0;
+                    noButtonsSince = 0;
+                    triggerEnsureReels();
+                    return;
+                }
                 Journal.add("Карточка без кнопок в Reels (рекомендации/вставка), листаю");
                 noButtonsSince = 0;
                 next();
@@ -600,6 +614,7 @@ public class ReelService extends AccessibilityService {
             return;
         }
         noButtonsSince = 0;
+        noButtonsSwipes = 0;
 
         // Определяем текущий ролик.
         // Когда листаем сами (selfScroll=true), таймер сбрасывается ТОЛЬКО в next() —
@@ -1787,21 +1802,49 @@ public class ReelService extends AccessibilityService {
     }
 
     void closeSheet() {
-        // Шторка комментариев не видна службе, поэтому ориентируемся на кнопки ролика:
-        // пока шторка открыта, «Нравится»/«Комментарий» закрыты ею.
-        for (int i = 0; i < 2; i++) {
-            if (reelButtonsVisible()) return;
-            performGlobalAction(GLOBAL_ACTION_BACK);
-            sleep(1300);
+        // 1) Сначала ищем системную кнопку закрытия шторки Instagram (background_dimmer desc="Закрыть") —
+        //    она закрывает шторку за 1 клик и никогда не выкидывает из Reels!
+        AccessibilityNodeInfo dimmer = findAll(new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                String id = x.getViewIdResourceName();
+                return id != null && id.endsWith("/background_dimmer") && x.isVisibleToUser();
+            }
+        });
+        if (dimmer != null) {
+            click(dimmer);
+            sleep(1100);
+            if (reelButtonsVisible() && !bottomSheetOpen(igRoot())) return;
         }
-        if (reelButtonsVisible()) return;
+        // 2) Запасной вариант: Назад (не больше 2 раз)
+        for (int i = 0; i < 2; i++) {
+            if (reelButtonsVisible() && !bottomSheetOpen(igRoot())) return;
+            performGlobalAction(GLOBAL_ACTION_BACK);
+            sleep(1200);
+        }
+        if (reelButtonsVisible() && !bottomSheetOpen(igRoot())) return;
+        // 3) Смахиваем шторку вниз
         int[] wh = screen();
         Path path = new Path();
         path.moveTo(wh[0] * 0.5f, wh[1] * 0.40f);
         path.lineTo(wh[0] * 0.5f, wh[1] * 0.95f);
-        gesture(path, 0, 350); // смахиваем шторку вниз
-        sleep(1300);
-        if (!reelButtonsVisible()) Journal.add("Комменты: не получилось закрыть шторку");
+        gesture(path, 0, 350);
+        sleep(1200);
+        if (!reelButtonsVisible() || bottomSheetOpen(igRoot())) Journal.add("Комменты: не получилось закрыть шторку");
+    }
+
+    /** Открыта нижняя шторка Instagram (комментарии, меню, репост и т.п.). */
+    boolean bottomSheetOpen(AccessibilityNodeInfo r) {
+        if (r == null) return false;
+        return find(r, new Match() {
+            public boolean ok(AccessibilityNodeInfo x) {
+                if (!x.isVisibleToUser()) return false;
+                String id = x.getViewIdResourceName();
+                return id != null && (id.endsWith("/comment_overswipe_dismiss_container")
+                        || id.endsWith("/layout_comment_thread_edittext_multiline")
+                        || id.endsWith("/background_dimmer")
+                        || id.endsWith("/bottom_sheet_drag_handle_prism"));
+            }
+        }) != null;
     }
 
     /** Видны кнопки текущего ролика (значит, поверх ничего не открыто). */
@@ -1828,7 +1871,10 @@ public class ReelService extends AccessibilityService {
         }) != null;
     }
 
-    boolean inReels() { return pagerVisible() && reelButtonsVisible() && !shareSheetOpen(); }
+    boolean inReels() {
+        AccessibilityNodeInfo r = igRoot();
+        return r != null && pagerVisible() && reelButtonsVisible(r) && !bottomSheetOpen(r) && !shareSheetOpen();
+    }
 
     boolean shareSheetOpen() {
         return findAll(new Match() {
@@ -1849,6 +1895,7 @@ public class ReelService extends AccessibilityService {
             AccessibilityNodeInfo r = igRoot();
             if (r == null) return; // Instagram не на экране: просто ждём
             if (closePopup(r)) { sleep(1000); continue; }
+            if (bottomSheetOpen(r)) { Journal.add("Закрываю открытую шторку"); closeSheet(); continue; }
             if (shareSheetOpen()) { performGlobalAction(GLOBAL_ACTION_BACK); sleep(1300); continue; }
             AccessibilityNodeInfo tab = find(r, new Match() {
                 public boolean ok(AccessibilityNodeInfo x) {
