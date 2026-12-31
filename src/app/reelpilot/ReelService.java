@@ -265,6 +265,7 @@ public class ReelService extends AccessibilityService {
         shotsOk = Build.VERSION.SDK_INT >= 30;
         pausedAt = 0;
         quickSkipStreak = 0;
+        noButtonsSwipes = 0;
         breakUntil = 0;
         nextBreakAt = now + randSec(1200, 2400); // короткая «пауза отвлёкся» раз в 20-40 мин
         pickSessionMood(now);
@@ -573,13 +574,18 @@ public class ReelService extends AccessibilityService {
             return;
         }
 
-        boolean pager = find(root, new Match() {
+        // В swipeable_tab_view_pager вкладки Дом/Reels/Директ живут в дереве одновременно:
+        // проверяем, что выбрана именно вкладка Reels (если нижняя панель видна) и pager в пределах экрана
+        boolean tabBarVisible = find(root, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
-                return id != null && id.endsWith("/clips_viewer_view_pager") && x.isVisibleToUser();
+                return id != null && id.endsWith("/clips_tab") && x.isVisibleToUser();
             }
         }) != null;
-        boolean buttons = reelButtonsVisible(root);
+        boolean onClipsTab = !tabBarVisible || isTabSelected(root, "/clips_tab");
+
+        boolean pager = onClipsTab && pagerVisible(root);
+        boolean buttons = onClipsTab && reelButtonsVisible(root);
         boolean reels = pager && buttons;
         if (reels != lastReels) { lastReels = reels; Journal.add(reels ? "Вижу Reels" : "Не вижу Reels"); }
 
@@ -592,8 +598,8 @@ public class ReelService extends AccessibilityService {
         }
         if (!buttons) {
             if (noButtonsSince == 0) noButtonsSince = now;
-            // Если открыта шторка комментариев / «Поделиться» / любая нижняя шторка — закрываем её, а НЕ листаем вверх!
-            if (bottomSheetOpen(root) || shareSheetOpen()) {
+            // Если открыта шторка «Поделиться» поверх Reels — закрываем её
+            if (shareSheetOpen()) {
                 if (now - lastEnsure >= 5000) triggerEnsureReels();
                 return;
             }
@@ -1622,7 +1628,7 @@ public class ReelService extends AccessibilityService {
         if (b == null) { Journal.add("Комменты: кнопка не найдена"); return; }
         click(b);
         sleep(1300 + rnd.nextInt(400));
-        if (reelButtonsVisible() && findInput() == null) { Journal.add("Комменты: окно не открылось"); return; }
+        if (!bottomSheetOpen(igRoot()) && reelButtonsVisible() && findInput() == null) { Journal.add("Комменты: окно не открылось"); return; }
 
         // Сколько скроллов делать в зависимости от числа комментариев
         int maxScrolls = (cnt >= 0 && cnt < 20) ? 2 : (2 + rnd.nextInt(3));
@@ -1813,15 +1819,20 @@ public class ReelService extends AccessibilityService {
         if (dimmer != null) {
             click(dimmer);
             sleep(1100);
-            if (reelButtonsVisible() && !bottomSheetOpen(igRoot())) return;
+            if (!bottomSheetOpen(igRoot())) return; // шторка закрылась — НЕ жмём лишний BACK!
         }
-        // 2) Запасной вариант: Назад (не больше 2 раз)
+        // 2) Запасной вариант: Назад (только пока шторка реально открыта или кнопок ролика нет, и только на вкладке Reels)
         for (int i = 0; i < 2; i++) {
-            if (reelButtonsVisible() && !bottomSheetOpen(igRoot())) return;
+            AccessibilityNodeInfo r = igRoot();
+            if (r == null) return;
+            boolean hasSheet = bottomSheetOpen(r);
+            if (!hasSheet && reelButtonsVisible(r)) return;
+            if (!hasSheet && !isTabSelected(r, "/clips_tab")) return; // уже ушли с вкладки Reels — стоп BACK!
             performGlobalAction(GLOBAL_ACTION_BACK);
             sleep(1200);
         }
-        if (reelButtonsVisible() && !bottomSheetOpen(igRoot())) return;
+        AccessibilityNodeInfo rEnd = igRoot();
+        if (rEnd == null || (!bottomSheetOpen(rEnd) && reelButtonsVisible(rEnd))) return;
         // 3) Смахиваем шторку вниз
         int[] wh = screen();
         Path path = new Path();
@@ -1829,7 +1840,9 @@ public class ReelService extends AccessibilityService {
         path.lineTo(wh[0] * 0.5f, wh[1] * 0.95f);
         gesture(path, 0, 350);
         sleep(1200);
-        if (!reelButtonsVisible() || bottomSheetOpen(igRoot())) Journal.add("Комменты: не получилось закрыть шторку");
+        AccessibilityNodeInfo rAfter = igRoot();
+        if (rAfter != null && (bottomSheetOpen(rAfter) || !reelButtonsVisible(rAfter)))
+            Journal.add("Комменты: не получилось закрыть шторку");
     }
 
     /** Открыта нижняя шторка Instagram (комментарии, меню, репост и т.п.). */
@@ -1847,33 +1860,47 @@ public class ReelService extends AccessibilityService {
         }) != null;
     }
 
-    /** Видны кнопки текущего ролика (значит, поверх ничего не открыто). */
+    /** Видны кнопки текущего ролика строго в пределах экрана (соседние вкладки ViewPager игнорируем). */
     boolean reelButtonsVisible() {
         return reelButtonsVisible(igRoot());
     }
 
     boolean reelButtonsVisible(AccessibilityNodeInfo r) {
-        return r != null && find(r, new Match() {
+        if (r == null) return false;
+        final int[] wh = screen();
+        return find(r, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
-                return id != null && (id.endsWith("/comment_button") || id.endsWith("/like_button")) && x.isVisibleToUser();
+                if (id == null || !(id.endsWith("/comment_button") || id.endsWith("/like_button")) || !x.isVisibleToUser())
+                    return false;
+                Rect b = new Rect();
+                x.getBoundsInScreen(b);
+                return b.right > 0 && b.left < wh[0] && b.bottom > 0 && b.top < wh[1];
             }
         }) != null;
     }
 
     boolean pagerVisible() {
-        AccessibilityNodeInfo r = igRoot();
-        return r != null && find(r, new Match() {
+        return pagerVisible(igRoot());
+    }
+
+    boolean pagerVisible(AccessibilityNodeInfo r) {
+        if (r == null) return false;
+        final int[] wh = screen();
+        return find(r, new Match() {
             public boolean ok(AccessibilityNodeInfo x) {
                 String id = x.getViewIdResourceName();
-                return id != null && id.endsWith("/clips_viewer_view_pager") && x.isVisibleToUser();
+                if (id == null || !id.endsWith("/clips_viewer_view_pager") || !x.isVisibleToUser()) return false;
+                Rect b = new Rect();
+                x.getBoundsInScreen(b);
+                return b.right > 0 && b.left < wh[0];
             }
         }) != null;
     }
 
     boolean inReels() {
         AccessibilityNodeInfo r = igRoot();
-        return r != null && pagerVisible() && reelButtonsVisible(r) && !bottomSheetOpen(r) && !shareSheetOpen();
+        return r != null && pagerVisible(r) && reelButtonsVisible(r) && !bottomSheetOpen(r) && !shareSheetOpen();
     }
 
     boolean shareSheetOpen() {
@@ -1923,14 +1950,6 @@ public class ReelService extends AccessibilityService {
             }
             return;
         }
-    }
-
-    boolean keyboardShown() {
-        try {
-            for (AccessibilityWindowInfo w : getWindows())
-                if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return true;
-        } catch (Throwable ignored) { }
-        return false;
     }
 
     AccessibilityNodeInfo findInput() {
